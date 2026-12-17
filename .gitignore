@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+*.pt
+*.onnx
+data/videos/*
+data/clips/*
+!data/videos/.gitkeep
+!data/clips/.gitkeep

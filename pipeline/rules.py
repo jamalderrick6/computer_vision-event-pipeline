@@ -1,0 +1,124 @@
+"""Per-frame rule evaluation. Pure functions, no I/O except load_rules."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import yaml
+
+Point = tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    type: str  # "line_crossing" | "zone_entry"
+    classes: tuple[str, ...] = ()  # empty = any class
+    points: tuple[Point, ...] = ()  # line: 2 points; zone: polygon
+    direction: str = "any"  # line only: any | positive | negative
+
+
+@dataclass(frozen=True)
+class CameraRules:
+    rules: tuple[Rule, ...] = ()
+    before_s: float = 5.0
+    after_s: float = 5.0
+
+
+def load_rules(path: str) -> dict[str, CameraRules]:
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    out: dict[str, CameraRules] = {}
+    for cam_id, cfg in (raw.get("cameras") or {}).items():
+        rules = []
+        for r in cfg.get("rules", []):
+            if r["type"] not in ("line_crossing", "zone_entry"):
+                raise ValueError(f"unknown rule type {r['type']!r} in rule {r.get('name')!r}")
+            pts = tuple((float(x), float(y)) for x, y in (r.get("points") or r.get("polygon")))
+            if r["type"] == "line_crossing" and len(pts) != 2:
+                raise ValueError(f"line rule {r['name']!r} needs exactly 2 points")
+            if r["type"] == "zone_entry" and len(pts) < 3:
+                raise ValueError(f"zone rule {r['name']!r} needs at least 3 points")
+            rules.append(
+                Rule(
+                    name=r["name"],
+                    type=r["type"],
+                    classes=tuple(r.get("classes", [])),
+                    points=pts,
+                    direction=r.get("direction", "any"),
+                )
+            )
+        inc = cfg.get("incident", {})
+        out[cam_id] = CameraRules(
+            tuple(rules), float(inc.get("before_s", 5)), float(inc.get("after_s", 5))
+        )
+    return out
+
+
+def bbox_center(b) -> Point:
+    return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
+
+
+def _cross(o: Point, a: Point, b: Point) -> float:
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def segments_cross(p1: Point, p2: Point, a: Point, b: Point) -> int:
+    """Return 0 if segment p1-p2 does not cross segment a-b (strictly), else the direction:
+    +1 if p2 is on the positive side of a->b (cross product > 0), -1 otherwise."""
+    d1, d2 = _cross(a, b, p1), _cross(a, b, p2)
+    d3, d4 = _cross(p1, p2, a), _cross(p1, p2, b)
+    if d1 * d2 < 0 and d3 * d4 < 0:
+        return 1 if d2 > 0 else -1
+    return 0
+
+
+def point_in_polygon(p: Point, poly: tuple[Point, ...]) -> bool:
+    x, y = p
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+@dataclass
+class RuleState:
+    """Per-track memory needed to detect transitions."""
+
+    last_center: dict[int, Point] = field(default_factory=dict)
+    inside: dict[tuple[int, str], bool] = field(default_factory=dict)
+
+
+def evaluate(rules: tuple[Rule, ...], state: RuleState, track_id: int, cls: str, bbox) -> list[str]:
+    """Return names of rules fired by this track on this frame; update state."""
+    center = bbox_center(bbox)
+    prev = state.last_center.get(track_id)
+    fired: list[str] = []
+    for rule in rules:
+        if rule.classes and cls not in rule.classes:
+            continue
+        if rule.type == "line_crossing":
+            if prev is None:
+                continue
+            d = segments_cross(prev, center, rule.points[0], rule.points[1])
+            if d == 0:
+                continue
+            if rule.direction == "positive" and d < 0:
+                continue
+            if rule.direction == "negative" and d > 0:
+                continue
+            fired.append(rule.name)
+        else:  # zone_entry: fires on outside -> inside transition only
+            now_in = point_in_polygon(center, rule.points)
+            key = (track_id, rule.name)
+            was_in = state.inside.get(key)
+            state.inside[key] = now_in
+            if now_in and was_in is False:
+                fired.append(rule.name)
+            # A track first seen already inside the zone is not an "entry".
+    state.last_center[track_id] = center
+    return fired

@@ -1,0 +1,16 @@
+# Example only. Coordinates are pixels in the video frame; adjust to your footage.
+cameras:
+  cam1:
+    incident:
+      before_s: 5
+      after_s: 5
+    rules:
+      - name: gate_line
+        type: line_crossing
+        points: [[100, 200], [500, 200]]
+        classes: [person]
+        direction: any          # any | positive | negative
+      - name: yard_zone
+        type: zone_entry
+        polygon: [[100, 100], [400, 100], [400, 300], [100, 300]]
+        classes: [person]

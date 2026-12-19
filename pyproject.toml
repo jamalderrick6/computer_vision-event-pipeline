@@ -15,6 +15,7 @@ dependencies = [
   "jinja2>=3.1",
   "uvicorn>=0.29",
   "anthropic>=0.40",
+  "lap>=0.5.12",  # ByteTrack dependency; Ultralytics would otherwise pip-install it at runtime
 ]
 
 [dependency-groups]

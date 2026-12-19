@@ -15,7 +15,7 @@ class StubDetector:
     """Scripted detections: track 1 'person' moves down across y=25 on frames 4->5;
     track 2 'car' present only on frames 0-2."""
 
-    def track(self, video_path):
+    def track(self, video_path, vid_stride=1):
         for i in range(30):
             dets = []
             if 0 <= i <= 29:
@@ -69,3 +69,25 @@ def test_reingest_refused_without_replace(session, tiny_video):
 def test_missing_video(session):
     with pytest.raises(FileNotFoundError):
         ingest(session, StubDetector(), "nope.mp4", "cam1", START)
+
+
+class StridedStub:
+    """Mimics the real detector: yields every Nth frame, frame_index = ORIGINAL index."""
+
+    def __init__(self):
+        self.seen_stride = None
+
+    def track(self, video_path, vid_stride=1):
+        self.seen_stride = vid_stride
+        for i in range(0, 30, vid_stride):
+            yield FrameResult(i, (Detection(1, "car", 0.9, (10, 5, 20, 15)),))
+
+
+def test_vid_stride_keeps_original_timeline(session, tiny_video):
+    det = StridedStub()
+    stats = ingest(session, det, tiny_video, "cam1", START, vid_stride=2)
+    assert det.seen_stride == 2
+    assert stats["vid_stride"] == 2 and stats["frames_processed"] == 15
+    assert stats["source_fps"] == 10.0
+    last = session.scalars(select(Event).where(Event.kind == "last_seen")).one()
+    assert last.video_time_seconds == pytest.approx(2.8)  # frame 28 / 10 fps, not 14 / 10

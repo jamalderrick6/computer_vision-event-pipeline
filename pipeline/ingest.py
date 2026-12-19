@@ -37,6 +37,7 @@ def ingest(
     start_time: datetime,
     rules: CameraRules | None = None,
     replace: bool = False,
+    vid_stride: int = 1,
 ) -> dict:
     """Run detection+tracking and store events. Returns measured stats (nothing estimated)."""
     video = str(video)
@@ -70,7 +71,7 @@ def ingest(
 
     def counted():
         nonlocal frame_count
-        for fr in detector.track(video):
+        for fr in detector.track(video, vid_stride):
             frame_count += 1
             yield fr
 
@@ -104,8 +105,10 @@ def ingest(
     for r in rows:
         by_kind[r.kind] = by_kind.get(r.kind, 0) + 1
     return {
+        "vid_stride": vid_stride,
+        "source_fps": fps,
         "frames_processed": frame_count,
-        "fps": fps,
+        "processing_fps": round(frame_count / elapsed, 2) if elapsed > 0 else None,
         "wall_seconds": round(elapsed, 2),
         "events": len(rows),
         "events_by_kind": by_kind,
@@ -117,13 +120,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pipeline.ingest")
     ap.add_argument("--video", required=True)
     ap.add_argument("--camera-id", required=True)
-    ap.add_argument("--start-time", required=True, help="ISO8601 wall time of video frame 0")
+    ap.add_argument(
+        "--start-time", help="ISO8601 wall time of frame 0 (default: camera start_time)"
+    )
+    ap.add_argument("--vid-stride", type=int, default=1, help="process every Nth frame")
     ap.add_argument("--replace", action="store_true", help="delete prior events for this video")
     ap.add_argument("--weights", default=config.YOLO_WEIGHTS)
     ap.add_argument("--rules", default=config.TRIGGERS_PATH)
     args = ap.parse_args(argv)
 
-    start = datetime.fromisoformat(args.start_time)
+    if args.vid_stride < 1:
+        ap.error("--vid-stride must be >= 1")
     if not Path(args.weights).is_file():
         print(
             f"weights not found at {args.weights}. Download is deliberately manual; see README.",
@@ -139,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:
         rules = load_rules(args.rules).get(args.camera_id)
     engine = make_engine()
     with make_session_factory(engine)() as session:
+        if args.start_time:
+            start = datetime.fromisoformat(args.start_time)
+        else:
+            cam = session.get(Camera, args.camera_id)
+            if cam is None or cam.start_time is None:
+                ap.error("no --start-time given and the camera has none registered")
+            start = cam.start_time
         stats = ingest(
             session,
             YoloByteTrackDetector(args.weights),
@@ -147,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             start,
             rules=rules,
             replace=args.replace,
+            vid_stride=args.vid_stride,
         )
     print(stats)
     return 0

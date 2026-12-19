@@ -11,3 +11,6 @@ data/videos/*
 data/clips/*
 !data/videos/.gitkeep
 !data/clips/.gitkeep
+.DS_Store
+data/frames/*
+!data/frames/.gitkeep

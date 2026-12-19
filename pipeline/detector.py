@@ -22,7 +22,7 @@ class FrameResult:
 
 
 class Detector(Protocol):
-    def track(self, video_path: str) -> Iterator[FrameResult]: ...
+    def track(self, video_path: str, vid_stride: int = 1) -> Iterator[FrameResult]: ...
 
 
 class YoloByteTrackDetector:
@@ -35,7 +35,9 @@ class YoloByteTrackDetector:
         self.conf = conf
         self.device = device
 
-    def track(self, video_path: str) -> Iterator[FrameResult]:
+    def track(self, video_path: str, vid_stride: int = 1) -> Iterator[FrameResult]:
+        """frame_index is the index in the ORIGINAL video, so time = frame_index / fps holds
+        whatever the stride."""
         results = self.model.track(
             source=video_path,
             stream=True,
@@ -43,6 +45,7 @@ class YoloByteTrackDetector:
             persist=True,
             conf=self.conf,
             device=self.device,
+            vid_stride=vid_stride,
             verbose=False,
         )
         for i, r in enumerate(results):
@@ -56,4 +59,4 @@ class YoloByteTrackDetector:
                     strict=True,
                 ):
                     dets.append(Detection(tid, r.names[k], float(c), tuple(box)))
-            yield FrameResult(i, tuple(dets))
+            yield FrameResult(i * vid_stride, tuple(dets))

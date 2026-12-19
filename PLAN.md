@@ -56,7 +56,7 @@ Deterministic checks first. Each statement is `supported`, `unsupported` or `unc
 Operator can edit, remove or approve. Flagged statements block approval until resolved. Approval locks the report as an immutable, numbered version. `audit_log` is append-only: a DB trigger blocks UPDATE and DELETE, and each row stores the hash of the previous row. Logs who did what, model, prompt version, event ids used, every edit. Tests prove updates and deletes fail and a tampered chain is detected.
 
 ### Phase 6: evaluation harness
-`eval/labels.json` (hand-labelled incidents; schema plus 3 examples). `python -m eval.run` computes from real runs only: identity switches per labelled incident, unsupported-statement rate before the operator sees the draft, operator edit rate, latency per stage, LLM cost per incident from API token usage. Writes `eval/results.md`. Missing labels: prints what is missing, invents nothing.
+`eval/labels.json` (hand-labelled incidents; schema plus 3 examples). `python -m eval.run` computes from real runs only: identity switches per labelled incident, unsupported-statement rate before the operator sees the draft, operator edit rate, latency per stage, LLM cost per incident from API token usage. Writes `eval/results.md`. Missing labels: prints what is missing, invents nothing. **Every table is split by camera: `cam_day` and `cam_night` are reported separately, never pooled** (night is a hard case).
 
 ### Phase 7: README and demo
 Mermaid architecture diagram, setup, evaluation table copied from `eval/results.md`, Known limits, `make demo`. Ends with the commands to reproduce results.

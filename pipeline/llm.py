@@ -21,6 +21,8 @@ class LLMResponse:
     stop_reason: str | None = None
     latency_s: float = 0.0
     request_id: str | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
 
 
 class LLMClient(Protocol):
@@ -33,7 +35,9 @@ class LLMConfigError(RuntimeError):
 
 class AnthropicLLM:
     """Messages API call. The key comes from ANTHROPIC_API_KEY only (never a file, never logged).
-    Opus 5.5 takes no sampling parameters and always thinks, so only effort is set. The SDK
+    Token counts come from the response's `usage`; latency is the client-side wall time of the
+    request (the API reports none). Opus 5.5 takes no sampling parameters and Sonnet 5.5 rejects
+    non-default ones, so none are sent; only effort is set. The SDK
     already retries transient HTTP errors (max_retries=2), so there is no retry loop here."""
 
     def __init__(self, model: str | None = None, effort: str | None = None):
@@ -64,6 +68,8 @@ class AnthropicLLM:
             stop_reason=msg.stop_reason,
             latency_s=round(time.perf_counter() - t0, 3),
             request_id=getattr(msg, "_request_id", None),
+            cache_read_input_tokens=getattr(msg.usage, "cache_read_input_tokens", None),
+            cache_creation_input_tokens=getattr(msg.usage, "cache_creation_input_tokens", None),
         )
 
 

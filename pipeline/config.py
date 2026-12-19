@@ -19,6 +19,8 @@ CLASS_MIN_SHARE = 0.75
 DIRECTION_MIN_MOVE = 0.5
 
 # Report writer. The model is overridable; the key is read from ANTHROPIC_API_KEY only.
-REPORT_MODEL = os.environ.get("REPORT_MODEL", "claude-opus-5-5")
+REPORT_MODEL = os.environ.get(
+    "REPORT_MODEL", "claude-sonnet-5-5"
+)  # Opus: REPORT_MODEL=claude-opus-5-5
 REPORT_EFFORT = os.environ.get("REPORT_EFFORT", "medium")
 REPORT_MAX_TOKENS = 16000

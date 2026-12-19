@@ -57,6 +57,24 @@ def summarize_track_classes(
     return out
 
 
+def track_class_summaries(session, camera_id: str, video_path: str, track_ids) -> dict:
+    """Class summaries of whole tracks (all their per-second observations in that video). The
+    writer and the claim check both call this, so they always agree on a track's class state."""
+    from sqlalchemy import select
+
+    from pipeline.models import Event
+
+    ids = sorted(set(track_ids))
+    if not ids:
+        return {}
+    seen = session.scalars(
+        select(Event).where(
+            Event.camera_id == camera_id, Event.kind == "track_seen", Event.track_id.in_(ids)
+        )
+    ).all()
+    return summarize_track_classes(e for e in seen if e.clip_ref["path"] == video_path)
+
+
 def track_direction(events: Iterable) -> tuple[str, list[int]]:
     """Image-axis direction of one track from its first and last event (by video time), using bbox
     centres. Returns (label, [first_event_id, last_event_id]).

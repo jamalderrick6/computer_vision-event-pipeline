@@ -12,16 +12,19 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
+import sys
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 
 from pipeline import config
-from pipeline.llm import AnthropicLLM, LLMClient
+from pipeline.llm import AnthropicLLM, LLMClient, LLMConfigError
 from pipeline.models import Event, Incident, IncidentEvent, Report, ReportStatement
-from pipeline.tracks import INSUFFICIENT, summarize_track_classes, track_direction
+from pipeline.pricing import PRICE_CHECKED, PRICE_SOURCE, cost_usd
+from pipeline.tracks import INSUFFICIENT, track_class_summaries, track_direction
 
 log = logging.getLogger("pipeline.writer")
 
@@ -97,14 +100,7 @@ def build_writer_input(session, incident_id: int) -> dict:
     video_path = paths.pop()
 
     track_ids = sorted({e.track_id for e in members if e.track_id is not None})
-    seen = session.scalars(
-        select(Event).where(
-            Event.camera_id == inc.camera_id,
-            Event.kind == "track_seen",
-            Event.track_id.in_(track_ids),
-        )
-    ).all()
-    tcs = summarize_track_classes(e for e in seen if e.clip_ref["path"] == video_path)
+    tcs = track_class_summaries(session, inc.camera_id, video_path, track_ids)
 
     tracks = []
     for tid in track_ids:
@@ -227,6 +223,15 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
             "latency_s": resp.latency_s,
             "stop_reason": resp.stop_reason,
             "request_id": resp.request_id,
+            "cache_read_input_tokens": resp.cache_read_input_tokens,
+            "cache_creation_input_tokens": resp.cache_creation_input_tokens,
+            "cost_usd": cost_usd(
+                resp.model,
+                resp.input_tokens,
+                resp.output_tokens,
+                resp.cache_read_input_tokens,
+                resp.cache_creation_input_tokens,
+            ),
             "raw_text": resp.text,
         }
         try:
@@ -249,6 +254,9 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
         vals = [a[key] for a in attempts if a.get(key) is not None]
         return sum(vals) if vals else None
 
+    answered = [a for a in attempts if "model" in a]  # attempts that got an API response
+    costs = [a["cost_usd"] for a in answered]
+
     report = Report(
         incident_id=incident_id,
         status="draft" if statements else "failed",
@@ -262,7 +270,13 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
                 "input_tokens": total("input_tokens"),
                 "output_tokens": total("output_tokens"),
                 "latency_s": round(sum(a.get("latency_s") or 0 for a in attempts), 3),
+                # None unless every answered attempt could be priced
+                "cost_usd": round(sum(costs), 6) if costs and None not in costs else None,
+                "price_source": PRICE_SOURCE,
+                "price_checked": PRICE_CHECKED,
             },
+            # Same hash = byte-identical system prompt + first user message, across models/runs.
+            "input_sha256": hashlib.sha256((SYSTEM_PROMPT + "\n---\n" + base).encode()).hexdigest(),
         },
     )
     session.add(report)
@@ -275,6 +289,41 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
         )
     session.commit()
     return report
+
+
+def format_report(rep: Report, statements) -> str:
+    """Plain-text summary for pasting: identity, exact-input hash, per-attempt API usage, cost and
+    client-side latency, then the statements. Every number is read back from the stored log."""
+    raw = rep.raw_output or {}
+    u = raw.get("usage", {})
+    lines = [
+        f"report {rep.id}  episode {rep.incident_id}  status {rep.status}",
+        f"model {rep.model}  prompt {rep.prompt_version}  input_sha256 {raw.get('input_sha256')}",
+    ]
+    for a in raw.get("attempts", []):
+        if "model" in a:
+            lines.append(
+                f"  attempt {a['attempt']}: {'ok' if a.get('ok') else 'REJECTED'}  "
+                f"tokens in/out {a['input_tokens']}/{a['output_tokens']} "
+                f"(cache read/write {a['cache_read_input_tokens']}/"
+                f"{a['cache_creation_input_tokens']})  "
+                f"latency {a['latency_s']} s (client wall time)  cost ${a['cost_usd']}  "
+                f"stop {a['stop_reason']}  request {a['request_id']}"
+            )
+            if not a.get("ok"):
+                lines.append(f"      reason: {a.get('rejected_because')}")
+                lines.append(f"      raw text starts: {a['raw_text'][:300]!r}")
+        else:
+            lines.append(f"  attempt {a['attempt']}: API error  {a.get('error')}")
+    lines.append(
+        f"total: attempts {u.get('attempts')}  tokens in/out {u.get('input_tokens')}/"
+        f"{u.get('output_tokens')}  latency {u.get('latency_s')} s  cost ${u.get('cost_usd')}  "
+        f"(prices {u.get('price_source')} checked {u.get('price_checked')})"
+    )
+    for st in statements:
+        chk = f"  [{st.check_status}: {st.check_reason}]" if st.check_status else ""
+        lines.append(f"  {st.position}. {st.text}  ids={st.event_ids}{chk}")
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -295,30 +344,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(build_writer_input(s, args.incident_id), indent=1))
             return 0
         if args.cmd == "draft":
-            rep = draft_report(s, AnthropicLLM(model=args.model), args.incident_id)
-            u = rep.raw_output["usage"]
-            print(
-                f"report {rep.id} status={rep.status} model={rep.model} attempts={u['attempts']} "
-                f"tokens in/out={u['input_tokens']}/{u['output_tokens']}"
-            )
+            try:
+                llm = AnthropicLLM(model=args.model)
+            except LLMConfigError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            rep = draft_report(s, llm, args.incident_id)
             args.report_id = rep.id
         rep = s.get(Report, args.report_id)
         if rep is None:
             print(f"no report {args.report_id}")
             return 2
-        print(f"report {rep.id} episode={rep.incident_id} status={rep.status}")
-        for st in s.scalars(
+        stmts = s.scalars(
             select(ReportStatement)
             .where(ReportStatement.report_id == rep.id)
             .order_by(ReportStatement.position)
-        ):
-            print(f"  {st.position}. {st.text}  {st.event_ids}")
-        for a in (rep.raw_output or {}).get("attempts", []):
-            if not a.get("ok"):
-                print(
-                    f"  attempt {a['attempt']} failed: "
-                    f"{a.get('rejected_because') or a.get('error')}"
-                )
+        ).all()
+        print(format_report(rep, stmts))
     return 0
 
 

@@ -80,3 +80,22 @@ def test_unpriced_model_gives_no_total_cost(session, episode):  # noqa: F811
     text = json.dumps([{"text": "x", "event_ids": ids}])
     rep = draft_report(session, UsageLLM("mystery-model", text, 10, 10, 1.0), inc.id)
     assert rep.raw_output["usage"]["cost_usd"] is None
+
+
+def test_draft_cli_prints_pasteable_summary(session, episode, monkeypatch, capsys):  # noqa: F811
+    """End-to-end CLI path after a successful draft (the real API is replaced by a stand-in)."""
+    from pipeline import db, writer
+
+    inc, _ = episode
+    ids = [e["id"] for e in build_writer_input(session, inc.id)["events"]][:2]
+    text = json.dumps([{"text": "A vehicle moved down the frame.", "event_ids": ids}])
+    monkeypatch.setattr(
+        writer, "AnthropicLLM", lambda model=None: UsageLLM(model, text, 9000, 400, 3.3)
+    )
+    monkeypatch.setattr(db, "make_engine", lambda *a, **k: session.get_bind())
+    rc = writer.main(["draft", "--incident-id", str(inc.id), "--model", "claude-opus-5-5"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "model claude-opus-5-5" in out and "tokens in/out 9000/400" in out
+    assert "cost $0.044" in out and "latency 3.3 s" in out and "input_sha256" in out
+    assert "A vehicle moved down the frame." in out

@@ -1,7 +1,7 @@
 # incident-report-pipeline
 
 Prototype: video -> events -> episodes -> cited LLM draft -> claim check -> operator approval -> audit log.
-Work in progress (Phases 0-3 of 7 built); see PLAN.md.
+Work in progress (Phases 0-4 of 7 built); see PLAN.md.
 
 **Terminology, and what the data is.** An **episode** is a time window around one or more rule firings. It is not an incident: **the two Pexels clips contain no real incidents**, only ordinary highway traffic, so every episode and every report in this repository describes normal traffic that happened to trip a rule. For historical reasons the database table, the model and the CLI module are still called `incidents` (`python -m pipeline.incidents`); in prose, the operator UI and the report wording, the word is "episode".
 
@@ -72,6 +72,15 @@ Both cameras fall below the 5-10 episodes target, and the episodes are not disti
 - **Model**: `REPORT_MODEL`, default `claude-sonnet-5-5`; select Opus with `REPORT_MODEL=claude-opus-5-5` (or `--model`). No sampling parameters are sent; only `REPORT_EFFORT` (default `medium`) is set. Refusal fallbacks are not enabled; a refusal is logged as a rejected attempt.
 - **What is recorded, and from where**: token counts (`input`, `output`, cache read/write) come from the API response's `usage`. Latency is the client-side wall time of the request (the API reports none). Cost is **not** returned by the API: it is those token counts times the price table in `pipeline/pricing.py` ($ per million tokens, input/output: Sonnet 5.5 2/10, Opus 5.5 4/20), checked against the Anthropic pricing page on 2026-12-19, which shows no last-updated date, so re-check before quoting a cost. Cost is `None` for an unknown model or when cache writes occur. `input_sha256` hashes the exact system prompt and first user message, so two reports with the same hash were drafted from byte-identical input.
 - **Status**: tested with `FakeLLM` only. **No call to the real API has been made yet, so there are no token, latency, cost or quality numbers.**
+
+## Claim check (Phase 4)
+`python -m pipeline.claimcheck run --report-id N` (no network) sets each statement to `supported`, `unsupported` or `uncertain`, stores the reason in `report_statements.check_reason`, and moves the report to `checked`. Only `draft` or `checked` reports can be checked.
+- **Checks**, all against the events the statement cites: every id belongs to the episode; counts (`N tracked vehicles`, `N of the M ...`, `a vehicle` = 1) against distinct tracks cited; class words against the track's stable dominant class; image-space direction phrases against `track_direction` of the cited events; video seconds, UTC wall times and durations against the cited events; a named rule must be on a cited event; terms the events cannot support (speed, accident, toward/away from the camera, ...) are `unsupported`.
+- **Class rule**: a class word about a track that is `class_uncertain` or `insufficient_observations` makes the statement `uncertain`, and the reason tells the operator which track and why. "N of the M tracked vehicles were cars" counts only stable tracks.
+- **Counts and tolerances**: a stated count larger than the tracks cited is `unsupported`; smaller is `uncertain` (the citation is broader than the claim). Time tolerances come from the precision the statement gives (a number stated to 1 decimal gets 0.10 s, to 0 decimals 0.55 s, plus 0.05 s for the writer input's rounding); wall times may be truncated, so they get a full unit of slack.
+- **`supported` means verified, not true**: at least one claim was verified and none failed. The checker reads free text with patterns, so a claim it cannot parse is not checked: "a car moved down the frame and then stopped" is `supported` if the car and direction check out, because "stopped" is not examined. A paraphrase the patterns miss (for example "a pair of vehicles") escapes the count check. A statement with nothing checkable is `uncertain`, never `supported`. How often the check misses or wrongly flags a statement has not been measured; that needs labelled drafts (Phase 6).
+- **Optional LLM check** (`--llm-check`, off by default, labelled `[LLM check, non-deterministic]`): asks a model about statements the deterministic check marked `supported`, and can only downgrade them, never upgrade. Its tokens, latency and cost are stored under `reports.raw_output["llm_check"]`.
+- Smoke-tested on real episode 11 with hand-written statements (correct and deliberately wrong), read-only; those are not metrics.
 
 ## Known limits
 - Track `direction` is movement in the image, not in the world: camera pan or zoom is not compensated, and on a diagonal road a vehicle can read as `down_right_frame` or `right_frame`.

@@ -55,6 +55,8 @@ Acceptance: `ruff check` and `pytest` run clean on the empty skeleton.
 Deterministic checks first. Each statement is `supported`, `unsupported` or `uncertain`, with a reason. An optional LLM check is off by default and labelled non-deterministic.
 A class statement about any non-stable track (`class_uncertain` or `insufficient_observations`) is `uncertain`, and the reason is shown to the operator.
 
+Status: deterministic check built (`pipeline/claimcheck.py`); counts, class, direction, time, rule and wording checks; the optional LLM check can only downgrade.
+
 ### Phase 5: operator and audit
 Operator can edit, remove or approve. Flagged statements block approval until resolved. Approval locks the report as an immutable, numbered version. `audit_log` is append-only: a DB trigger blocks UPDATE and DELETE, and each row stores the hash of the previous row. Logs who did what, model, prompt version, event ids used, every edit. Tests prove updates and deletes fail and a tampered chain is detected.
 

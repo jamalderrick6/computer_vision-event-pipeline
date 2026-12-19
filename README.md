@@ -41,7 +41,26 @@ uv run python -m pipeline.ingest --video data/videos/day_clip.mp4 --camera-id ca
 - Incident count is whatever the geometry produces. It is **not** capped or tuned artificially; adjust the line, zone or direction in `config/triggers.yaml` and re-ingest.
 - `python -m pipeline.incidents preview --camera-id cam_day` prints, per rule, the trigger events, distinct tracks and incidents that rule yields alone, plus the combined count. It writes nothing.
 - Incident clips are re-encoded by ffmpeg to at most 1280 px wide, so pixel coordinates in a clip are not the original frame's coordinates.
-- Statements use each track's **most frequent class** (`pipeline/tracks.py`). A track is **class-uncertain** when that class covers under 75% of its per-second observations (`CLASS_MIN_SHARE`, a starting value, not tuned). The claim check (Phase 4) will mark a class statement `uncertain` for such tracks.
+- Statements use each track's **most frequent class** (`pipeline/tracks.py`), computed from one observation per track per second. Each track has one of three class-stability states: `insufficient_observations` (fewer than 3 observations), `class_uncertain` (at least 3 observations and top-class share below 75%) or `stable`. The thresholds (`CLASS_MIN_OBS`, `CLASS_MIN_SHARE`) are starting values, not tuned. The claim check (Phase 4) will mark a class statement `uncertain` for `class_uncertain` tracks; how it treats `insufficient_observations` is still to be decided.
+- `python -m pipeline.frame --overlay --camera-id cam_day --video ... --at 13` draws the configured lines (with an arrow for direction) and zones with their rule names onto a frame. `direction` is `up|down|left|right` (image movement, independent of how the line was drawn) or `positive|negative` (relative to the line). A rule with `comparison_only: true` records its events but builds no incidents.
+
+## Trigger preview (real clips, `--vid-stride 2`, window -3 s/+3 s, cap 12 s)
+Counts are what the pretrained detector and tracker produced; nothing was checked against hand labels.
+
+| `cam_day` rule | trigger events | tracks | incidents alone |
+|---|---|---|---|
+| day_line_trucks_buses | 1 | 1 | 1 |
+| day_line_all_vehicles (comparison only) | 30 | 30 | 4 |
+| day_zone_right_lane | 25 | 23 | 4 |
+| **combined (comparison rule excluded)** | | | **4** |
+
+| `cam_night` rule | trigger events | tracks | incidents alone |
+|---|---|---|---|
+| night_line_left_carriageway | 12 | 12 | 3 |
+| night_zone_right_carriageway | 24 | 24 | 3 |
+| **combined** | | | **3** |
+
+Both cameras fall below the 5-10 incidents target, and the incidents are not distinct events: the busy rules fire about once a second, so merged windows cover the whole clip and the 12 s cap alone decides where one incident ends and the next begins. Reproduce with `python -m pipeline.incidents preview --camera-id cam_day`.
 
 ## Known limits
 - `docker-compose.yml` is **untested**: no Docker daemon was available in the dev environment. The Alembic migration was verified (up, down, up) against Postgres 16 from Homebrew instead.
@@ -49,7 +68,9 @@ uv run python -m pipeline.ingest --video data/videos/day_clip.mp4 --camera-id ca
 - A track first seen already inside a zone does not fire `zone_entry`. An ID switch can fire it again or miss it.
 - `line_crossing` uses the bbox centre between consecutive frames; a detection gap spanning the line can miss a crossing.
 - `--vid-stride 2` processes every second frame. Line crossings are tested between processed frames only, so fast movers have a larger gap than at stride 1. Timestamps still use the original frame index.
-- Class-uncertainty is measured from one observation per track per second. On the ingested clips (stride 2) `cam_day` has 10 of 105 tracks below the 75% share (7 of the 56 with at least 3 observations) and `cam_night` 1 of 69 (0 of 39). Many day flags are 2-observation tracks at exactly 50%, so short tracks are noisy.
+- Class stability (stride 2, one observation per track per second): `cam_day` has 105 tracks: 49 `stable`, 7 `class_uncertain`, 49 `insufficient_observations`. `cam_night` has 69 tracks: 39 `stable`, 0 `class_uncertain`, 30 `insufficient_observations`. Many tracks are too short to judge, so "stable" is not evidence of a correct class.
+- Rules match the detector's class on a single frame. `day_line_trucks_buses` therefore fires for any vehicle labelled truck or bus at the crossing frame, even one that is a car in most other frames; check the track's most frequent class before trusting it.
+- On `cam_day` the right-lane zone's top edge lies on the same y=700 line, so a vehicle entering from above can fire both the line and the zone.
 - Night clip is a hard case (see Data). No detection or tracking quality has been measured on either clip yet; the event counts say what the model produced, not what was there.
 - Per-track class labels can change over a track's life (the detector re-labels car/truck/bus between frames), so "events by class" counts are detector output, not ground truth.
 - Ultralytics is AGPL-3.0; fine for a prototype, check before any service deployment.

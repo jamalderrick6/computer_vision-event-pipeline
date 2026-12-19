@@ -53,3 +53,36 @@ def test_point_in_polygon():
     sq = ZONE.points
     assert point_in_polygon((5, 5), sq)
     assert not point_in_polygon((11, 5), sq)
+
+
+def _cross_dir(direction, p1, p2, pts=((0.0, 10.0), (20.0, 10.0))):
+    r = Rule("r", "line_crossing", (), pts, direction)
+    st = RuleState()
+    evaluate((r,), st, 1, "car", box(*p1))
+    return evaluate((r,), st, 1, "car", box(*p2))
+
+
+def test_image_directions_ignore_how_the_line_was_drawn():
+    assert _cross_dir("down", (5, 5), (5, 15)) == ["r"]
+    assert _cross_dir("down", (5, 15), (5, 5)) == []
+    assert _cross_dir("up", (5, 15), (5, 5)) == ["r"]
+    # same line drawn right-to-left: 'down' still means y increasing
+    rev = ((20.0, 10.0), (0.0, 10.0))
+    assert _cross_dir("down", (5, 5), (5, 15), rev) == ["r"]
+    vert = ((10.0, 0.0), (10.0, 20.0))
+    assert _cross_dir("right", (5, 5), (15, 5), vert) == ["r"]
+    assert _cross_dir("left", (5, 5), (15, 5), vert) == []
+
+
+def test_unknown_direction_rejected(tmp_path):
+    import pytest
+
+    from pipeline.rules import load_rules
+
+    p = tmp_path / "t.yaml"
+    p.write_text(
+        "cameras:\n  c:\n    rules:\n      - {name: a, type: line_crossing,"
+        " points: [[0,0],[1,0]], direction: sideways}\n"
+    )
+    with pytest.raises(ValueError):
+        load_rules(str(p))

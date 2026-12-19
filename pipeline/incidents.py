@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,6 +21,7 @@ from sqlalchemy import delete, select
 from pipeline import config
 from pipeline.models import Event, Incident, IncidentEvent, Report
 from pipeline.rules import CameraRules, load_rules
+from pipeline.tracks import summarize_track_classes
 
 TRIGGER_KINDS = ("line_crossing", "zone_entry")
 
@@ -132,10 +134,10 @@ def extract_clip(video: str, start_s: float, end_s: float, out_path: str) -> Non
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
-def _triggers(session, camera_id: str, rule: str | None = None) -> list[Trigger]:
+def _triggers(session, camera_id: str, exclude: frozenset[str] = frozenset()) -> list[Trigger]:
     q = select(Event).where(Event.camera_id == camera_id, Event.kind.in_(TRIGGER_KINDS))
-    if rule:
-        q = q.where(Event.rule_name == rule)
+    if exclude:
+        q = q.where(Event.rule_name.not_in(exclude))
     return [
         Trigger(e.id, e.clip_ref["path"], e.video_time_seconds, e.wall_time, e.rule_name, e.kind)
         for e in session.scalars(q)
@@ -156,6 +158,11 @@ def preview(session, camera_id: str, rules: CameraRules) -> dict:
     would produce ALONE; then the combined count. Nothing is written."""
     trig = _triggers(session, camera_id)
     dur = _durations(trig)
+    tcs = summarize_track_classes(
+        session.scalars(
+            select(Event).where(Event.camera_id == camera_id, Event.kind == "track_seen")
+        )
+    )
     out: dict = {"camera_id": camera_id, "rules": {}}
     for r in rules.rules:
         mine = [t for t in trig if t.rule_name == r.name]
@@ -168,12 +175,22 @@ def preview(session, camera_id: str, rules: CameraRules) -> dict:
         specs = assemble(mine, rules.before_s, rules.after_s, rules.max_incident_s, dur)
         out["rules"][r.name] = {
             "type": r.type,
+            "comparison_only": r.comparison_only,
             "trigger_events": len(mine),
             "tracks": len(ids),
             "incidents_alone": len(specs),
+            "dominant_class_of_tracks": dict(Counter(tcs[i].dominant for i in ids if i in tcs)),
+            "class_states_of_tracks": dict(Counter(tcs[i].state for i in ids if i in tcs)),
         }
-    combined = assemble(trig, rules.before_s, rules.after_s, rules.max_incident_s, dur)
-    out["combined_incidents"] = len(combined)
+    skip = {r.name for r in rules.rules if r.comparison_only}
+    real = [t for t in trig if t.rule_name not in skip]
+    out["combined_incidents"] = len(
+        assemble(real, rules.before_s, rules.after_s, rules.max_incident_s, dur)
+    )
+    out["combined_incl_comparison"] = len(
+        assemble(trig, rules.before_s, rules.after_s, rules.max_incident_s, dur)
+    )
+    combined = assemble(real, rules.before_s, rules.after_s, rules.max_incident_s, dur)
     out["windows"] = [(round(s.start_s, 1), round(s.end_s, 1), s.trigger_name) for s in combined]
     return out
 
@@ -187,7 +204,8 @@ def build_incidents(
     replace: bool = False,
     clip_dir: str = "data/clips",
 ) -> list[Incident]:
-    trig = _triggers(session, camera_id)
+    skip = frozenset(r.name for r in rules.rules if r.comparison_only)
+    trig = _triggers(session, camera_id, skip)
     specs = assemble(trig, rules.before_s, rules.after_s, rules.max_incident_s, _durations(trig))
     old = session.scalars(select(Incident).where(Incident.camera_id == camera_id)).all()
     if old:
@@ -275,11 +293,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"max_incident={rules.max_incident_s}s"
             )
             for name, r in res["rules"].items():
+                tag = " [comparison only]" if r["comparison_only"] else ""
                 print(
-                    f"  rule {name} ({r['type']}): trigger_events={r['trigger_events']} "
+                    f"  rule {name} ({r['type']}){tag}: trigger_events={r['trigger_events']} "
                     f"tracks={r['tracks']} incidents_alone={r['incidents_alone']}"
                 )
-            print(f"  combined incidents: {res['combined_incidents']}")
+                print(
+                    f"      track dominant class: {r['dominant_class_of_tracks']}  "
+                    f"class states: {r['class_states_of_tracks']}"
+                )
+            print(
+                f"  combined incidents (comparison-only rules excluded): "
+                f"{res['combined_incidents']}"
+            )
+            if res["combined_incl_comparison"] != res["combined_incidents"]:
+                print(f"  combined incl. comparison-only rules: {res['combined_incl_comparison']}")
             for w in res["windows"]:
                 print(f"    {w[0]}-{w[1]}s  {w[2]}")
             return 0

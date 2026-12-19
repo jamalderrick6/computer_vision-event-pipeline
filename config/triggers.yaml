@@ -17,9 +17,38 @@ cameras:
         type: line_crossing
         points: [[100, 200], [500, 200]]
         classes: [vehicle]
-        direction: any          # any | positive | negative
+        direction: any          # any | up | down | left | right | positive | negative
       - name: yard_zone
         type: zone_entry
         polygon: [[100, 100], [400, 100], [400, 300], [100, 300]]
         classes: [vehicle]
-  # cam_day / cam_night: waiting for line and zone coordinates (not guessed).
+  cam_day:       # 1920x1080; vehicles move toward the camera, i.e. DOWN the frame
+    incident: {before_s: 3, after_s: 3, max_incident_s: 12}
+    rules:
+      - name: day_line_trucks_buses
+        type: line_crossing
+        points: [[330, 700], [1700, 700]]   # across all three lanes, where vehicles are large
+        direction: down
+        classes: [truck, bus]
+      - name: day_line_all_vehicles
+        type: line_crossing                 # same line, for comparison: no incidents built from it
+        points: [[330, 700], [1700, 700]]
+        direction: down
+        classes: [vehicle]
+        comparison_only: true
+      - name: day_zone_right_lane
+        type: zone_entry
+        polygon: [[1281, 700], [1702, 700], [1920, 780], [1920, 987]]
+        classes: [vehicle]
+  cam_night:     # 3840x2160; bridge view down the road
+    incident: {before_s: 3, after_s: 3, max_incident_s: 12}
+    rules:
+      - name: night_line_left_carriageway   # sparse traffic coming toward the camera
+        type: line_crossing
+        points: [[1050, 1600], [1760, 1600]]
+        direction: down
+        classes: [vehicle]
+      - name: night_zone_right_carriageway  # many cars moving away from the camera
+        type: zone_entry
+        polygon: [[2000, 1600], [2740, 1600], [3160, 2000], [1990, 2000]]
+        classes: [vehicle]

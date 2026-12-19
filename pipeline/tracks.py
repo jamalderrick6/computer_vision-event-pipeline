@@ -11,6 +11,10 @@ from dataclasses import dataclass
 
 from pipeline import config
 
+STABLE = "stable"
+CLASS_UNCERTAIN = "class_uncertain"
+INSUFFICIENT = "insufficient_observations"
+
 
 @dataclass(frozen=True)
 class TrackClass:
@@ -20,11 +24,13 @@ class TrackClass:
     observations: int
     changes: int  # adjacent observations whose class differs, in time order
     counts: dict[str, int]
-    uncertain: bool
+    state: str  # STABLE | CLASS_UNCERTAIN | INSUFFICIENT
 
 
 def summarize_track_classes(
-    events: Iterable, min_share: float = config.CLASS_MIN_SHARE
+    events: Iterable,
+    min_share: float = config.CLASS_MIN_SHARE,
+    min_obs: int = config.CLASS_MIN_OBS,
 ) -> dict[int, TrackClass]:
     """Uses `track_seen` events only (one per track per second), so each second counts once.
     Ties go to the class observed first. Needs .kind .track_id .cls .video_time_seconds."""
@@ -41,9 +47,13 @@ def summarize_track_classes(
         dominant = next(c for c in seq if counts[c] == top)
         share = top / len(seq)
         changes = sum(1 for a, b in zip(seq, seq[1:], strict=False) if a != b)
-        out[tid] = TrackClass(
-            tid, dominant, share, len(seq), changes, dict(counts), share < min_share
-        )
+        if len(seq) < min_obs:
+            state = INSUFFICIENT
+        elif share < min_share:
+            state = CLASS_UNCERTAIN
+        else:
+            state = STABLE
+        out[tid] = TrackClass(tid, dominant, share, len(seq), changes, dict(counts), state)
     return out
 
 
@@ -63,19 +73,12 @@ def main(argv: list[str] | None = None) -> int:
         ).all()
     tcs = summarize_track_classes(evs, args.min_share)
     multi = [t for t in tcs.values() if len(t.counts) > 1]
-    long_ = [t for t in tcs.values() if t.observations >= 3]
-    print(f"camera={args.camera_id} min_share={args.min_share}")
-    print(
-        f"tracks={len(tcs)}  with>1 class={len(multi)}  "
-        f"class-uncertain={sum(t.uncertain for t in tcs.values())}"
-    )
-    print(
-        f"tracks with >=3 observations={len(long_)}  of which uncertain="
-        f"{sum(t.uncertain for t in long_)}"
-    )
+    states = Counter(t.state for t in tcs.values())
+    print(f"camera={args.camera_id} min_share={args.min_share} min_obs={config.CLASS_MIN_OBS}")
+    print(f"tracks={len(tcs)}  with>1 class={len(multi)}  states={dict(states)}")
     print("dominant class counts:", dict(Counter(t.dominant for t in tcs.values())))
     for t in sorted(multi, key=lambda t: t.share)[:8]:
-        print(f"  track {t.track_id}: {t.counts} share={t.share:.2f} changes={t.changes}")
+        print(f"  track {t.track_id}: {t.counts} share={t.share:.2f} changes={t.changes} {t.state}")
     return 0
 
 

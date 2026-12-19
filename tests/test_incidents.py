@@ -129,15 +129,19 @@ def test_preview_counts_per_rule(session):
     session.add(Camera(id="c"))
     for t in (10, 11, 40):
         _ev(session, "line_crossing", t, int(t), "car", rule="gate")
+        _ev(session, "track_seen", t, int(t), "truck")  # one observation each -> insufficient
     rules = CameraRules(
         rules=(RULES.rules[0], Rule("z", "zone_entry", (), ((0, 0), (1, 0), (1, 1))))
     )
     res = preview(session, "c", rules)
     assert res["rules"]["gate"] == {
         "type": "line_crossing",
+        "comparison_only": False,
         "trigger_events": 3,
         "tracks": 3,
         "incidents_alone": 2,
+        "dominant_class_of_tracks": {"truck": 3},
+        "class_states_of_tracks": {"insufficient_observations": 3},
     }
     assert res["rules"]["z"]["incidents_alone"] == 0 and res["combined_incidents"] == 2
 
@@ -156,6 +160,44 @@ def test_dominant_class_and_uncertainty():
     evs += [ev(i, c, 2) for i, c in enumerate(["car", "truck", "car", "truck"])]  # flicker
     evs += [ev(0, "bus", 3, "first_seen")]  # ignored: only track_seen counts
     tc = summarize_track_classes(evs)
-    assert tc[1].dominant == "car" and tc[1].share == 0.75 and not tc[1].uncertain
-    assert tc[2].dominant == "car" and tc[2].share == 0.5 and tc[2].uncertain  # tie -> first seen
-    assert tc[2].changes == 3 and 3 not in tc
+    assert tc[1].dominant == "car" and tc[1].share == 0.75 and tc[1].state == "stable"
+    assert tc[2].dominant == "car" and tc[2].share == 0.5  # tie -> first seen
+    assert tc[2].state == "class_uncertain" and tc[2].changes == 3 and 3 not in tc
+
+
+def test_three_class_states():
+    def seq(tid, classes):
+        return [
+            NS(kind="track_seen", track_id=tid, cls=c, video_time_seconds=i)
+            for i, c in enumerate(classes)
+        ]
+
+    evs = seq(1, ["car", "car", "car"])  # 3 obs, share 1.0
+    evs += seq(2, ["car", "truck", "car"])  # 3 obs, share 0.67 < 0.75
+    evs += seq(3, ["car", "truck"])  # 2 obs: share 0.5 but too few to judge
+    evs += seq(4, ["car"])  # 1 obs
+    evs += seq(5, ["car", "car", "car", "truck"])  # share exactly 0.75 -> stable
+    tc = summarize_track_classes(evs)
+    assert {i: tc[i].state for i in tc} == {
+        1: "stable",
+        2: "class_uncertain",
+        3: "insufficient_observations",
+        4: "insufficient_observations",
+        5: "stable",
+    }
+
+
+def test_comparison_only_rules_build_no_incidents(session):
+    session.add(Camera(id="c"))
+    _ev(session, "line_crossing", 10, 1, "car", rule="gate")
+    _ev(session, "line_crossing", 40, 2, "car", rule="cmp")
+    rules = CameraRules(
+        rules=(
+            Rule("gate", "line_crossing", (), ((0, 0), (1, 0))),
+            Rule("cmp", "line_crossing", (), ((0, 0), (1, 0)), comparison_only=True),
+        )
+    )
+    res = preview(session, "c", rules)
+    assert res["rules"]["cmp"]["incidents_alone"] == 1 and res["rules"]["cmp"]["comparison_only"]
+    assert res["combined_incidents"] == 1 and res["combined_incl_comparison"] == 2
+    assert len(build_incidents(session, "c", rules, make_clips=False)) == 1

@@ -15,7 +15,13 @@ class Rule:
     type: str  # "line_crossing" | "zone_entry"
     classes: tuple[str, ...] = ()  # empty = any class
     points: tuple[Point, ...] = ()  # line: 2 points; zone: polygon
-    direction: str = "any"  # line only: any | positive | negative
+    direction: str = "any"  # line only, see DIRECTIONS
+    comparison_only: bool = False  # events are recorded, but no incidents are built from them
+
+
+# up/down/left/right are IMAGE directions of the track's movement across the line (down = y grows),
+# independent of which way the line was drawn. positive/negative are relative to the line a->b.
+DIRECTIONS = ("any", "positive", "negative", "up", "down", "left", "right")
 
 
 # Detector labels flip between these on one physical vehicle, so rules match the group, not a label.
@@ -55,6 +61,8 @@ def load_rules(path: str) -> dict[str, CameraRules]:
                 raise ValueError(f"line rule {r['name']!r} needs exactly 2 points")
             if r["type"] == "zone_entry" and len(pts) < 3:
                 raise ValueError(f"zone rule {r['name']!r} needs at least 3 points")
+            if r.get("direction", "any") not in DIRECTIONS:
+                raise ValueError(f"rule {r['name']!r}: direction must be one of {DIRECTIONS}")
             rules.append(
                 Rule(
                     name=r["name"],
@@ -62,6 +70,7 @@ def load_rules(path: str) -> dict[str, CameraRules]:
                     classes=expand_classes(r.get("classes", []), groups),
                     points=pts,
                     direction=r.get("direction", "any"),
+                    comparison_only=bool(r.get("comparison_only", False)),
                 )
             )
         inc = cfg.get("incident", {})
@@ -128,6 +137,15 @@ def evaluate(rules: tuple[Rule, ...], state: RuleState, track_id: int, cls: str,
             if rule.direction == "positive" and d < 0:
                 continue
             if rule.direction == "negative" and d > 0:
+                continue
+            dx, dy = center[0] - prev[0], center[1] - prev[1]
+            wrong_way = {
+                "down": dy <= 0,
+                "up": dy >= 0,
+                "right": dx <= 0,
+                "left": dx >= 0,
+            }.get(rule.direction, False)
+            if wrong_way:
                 continue
             fired.append(rule.name)
         else:  # zone_entry: fires on outside -> inside transition only

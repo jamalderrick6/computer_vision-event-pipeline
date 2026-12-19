@@ -29,3 +29,42 @@ def test_frame_cli_writes_images(tiny_video, tmp_path, capsys):
 def test_frame_past_end_rejected(tiny_video):
     with pytest.raises(ValueError):
         extract_frame(tiny_video, 99)
+
+
+def test_overlay_draws_rules_and_cli_names_file(tiny_video, tmp_path):
+    import numpy as np
+
+    from pipeline.frame import draw_overlay
+    from pipeline.rules import CameraRules, Rule
+
+    cr = CameraRules(
+        rules=(
+            Rule("ln", "line_crossing", (), ((2.0, 24.0), (60.0, 24.0)), "down"),
+            Rule("zn", "zone_entry", (), ((5.0, 5.0), (30.0, 5.0), (30.0, 20.0))),
+        )
+    )
+    frame = np.zeros((48, 64, 3), np.uint8)
+    out = draw_overlay(frame, cr)
+    assert out.shape == frame.shape and out.any() and not frame.any()
+    yaml = tmp_path / "t.yaml"
+    yaml.write_text(
+        "cameras:\n  c:\n    rules:\n      - {name: ln, type: line_crossing,"
+        " points: [[2,24],[60,24]], direction: down}\n"
+    )
+    rc = main(
+        [
+            "--video",
+            tiny_video,
+            "--at",
+            "1",
+            "--out-dir",
+            str(tmp_path),
+            "--no-grid",
+            "--overlay",
+            "--camera-id",
+            "c",
+            "--rules",
+            str(yaml),
+        ]
+    )
+    assert rc == 0 and (tmp_path / "tiny_t1s_overlay.jpg").exists()

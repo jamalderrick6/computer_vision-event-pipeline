@@ -13,3 +13,12 @@ TRIGGERS_PATH = os.environ.get("TRIGGERS_PATH", "config/triggers.yaml")
 # 3 and 0.75 are starting values, not tuned; see README Known limits.
 CLASS_MIN_OBS = 3
 CLASS_MIN_SHARE = 0.75
+
+# Track direction (image axes) from the first and last observation of a track in an episode.
+# Movement shorter than this fraction of the mean bbox height counts as "little_movement".
+DIRECTION_MIN_MOVE = 0.5
+
+# Report writer. The model is overridable; the key is read from ANTHROPIC_API_KEY only.
+REPORT_MODEL = os.environ.get("REPORT_MODEL", "claude-opus-5-5")
+REPORT_EFFORT = os.environ.get("REPORT_EFFORT", "medium")
+REPORT_MAX_TOKENS = 16000

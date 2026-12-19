@@ -1,7 +1,9 @@
 # incident-report-pipeline
 
-Prototype: video -> events -> incidents -> cited LLM draft -> claim check -> operator approval -> audit log.
-Work in progress (Phase 1 of 7 done, plus day/night ingest); see PLAN.md.
+Prototype: video -> events -> episodes -> cited LLM draft -> claim check -> operator approval -> audit log.
+Work in progress (Phases 0-3 of 7 built); see PLAN.md.
+
+**Terminology, and what the data is.** An **episode** is a time window around one or more rule firings. It is not an incident: **the two Pexels clips contain no real incidents**, only ordinary highway traffic, so every episode and every report in this repository describes normal traffic that happened to trip a rule. For historical reasons the database table, the model and the CLI module are still called `incidents` (`python -m pipeline.incidents`); in prose, the operator UI and the report wording, the word is "episode".
 
 ## Setup (current state)
 ```
@@ -35,34 +37,44 @@ uv run python -m pipeline.frame --video data/videos/day_clip.mp4 --at 3 --at 13 
 uv run python -m pipeline.ingest --video data/videos/day_clip.mp4 --camera-id cam_day --vid-stride 2 --replace
 ```
 
-## Triggers and incidents
+## Triggers and episodes
 - Rules use a **vehicle class group** (car, truck, bus, motorcycle), because the detector re-labels one vehicle between them.
-- An incident is a window of 3 s before and 3 s after a trigger event. Overlapping windows merge into one incident, which is capped at `max_incident_s` (12 s by default, my choice) so busy traffic does not become one giant incident. When the cap forces a split, the second window overlaps the first.
-- Incident count is whatever the geometry produces. It is **not** capped or tuned artificially; adjust the line, zone or direction in `config/triggers.yaml` and re-ingest.
-- `python -m pipeline.incidents preview --camera-id cam_day` prints, per rule, the trigger events, distinct tracks and incidents that rule yields alone, plus the combined count. It writes nothing.
-- Incident clips are re-encoded by ffmpeg to at most 1280 px wide, so pixel coordinates in a clip are not the original frame's coordinates.
-- Statements use each track's **most frequent class** (`pipeline/tracks.py`), computed from one observation per track per second. Each track has one of three class-stability states: `insufficient_observations` (fewer than 3 observations), `class_uncertain` (at least 3 observations and top-class share below 75%) or `stable`. The thresholds (`CLASS_MIN_OBS`, `CLASS_MIN_SHARE`) are starting values, not tuned. The claim check (Phase 4) will mark a class statement `uncertain` for `class_uncertain` tracks; how it treats `insufficient_observations` is still to be decided.
-- `python -m pipeline.frame --overlay --camera-id cam_day --video ... --at 13` draws the configured lines (with an arrow for direction) and zones with their rule names onto a frame. `direction` is `up|down|left|right` (image movement, independent of how the line was drawn) or `positive|negative` (relative to the line). A rule with `comparison_only: true` records its events but builds no incidents.
+- An episode is a window of 3 s before and 3 s after a trigger event. Overlapping windows merge into one episode, which is capped at `max_incident_s` (12 s by default, my choice) so busy traffic does not become one giant episode. When the cap forces a split, the second window overlaps the first.
+- Episode count is whatever the geometry produces. It is **not** capped or tuned artificially; adjust the line, zone or direction in `config/triggers.yaml` and re-ingest.
+- `python -m pipeline.incidents preview --camera-id cam_day` prints, per rule, the trigger events, distinct tracks and episodes that rule yields alone, plus the combined count. It writes nothing.
+- Episode clips are re-encoded by ffmpeg to at most 1280 px wide, so pixel coordinates in a clip are not the original frame's coordinates.
+- Statements use each track's **most frequent class** (`pipeline/tracks.py`), computed from one observation per track per second. Each track has one of three class-stability states: `insufficient_observations` (fewer than 3 observations), `class_uncertain` (at least 3 observations and top-class share below 75%) or `stable`. The thresholds (`CLASS_MIN_OBS`, `CLASS_MIN_SHARE`) are starting values, not tuned. The claim check (Phase 4) marks a class statement about **any non-stable track** (`class_uncertain` or `insufficient_observations`) `uncertain`, and shows the operator the reason.
+- `python -m pipeline.frame --overlay --camera-id cam_day --video ... --at 13` draws the configured lines (with an arrow for direction) and zones with their rule names onto a frame. `direction` is `up|down|left|right` (image movement, independent of how the line was drawn) or `positive|negative` (relative to the line). A rule with `comparison_only: true` records its events but builds no episodes.
 
 ## Trigger preview (real clips, `--vid-stride 2`, window -3 s/+3 s, cap 12 s)
 Counts are what the pretrained detector and tracker produced; nothing was checked against hand labels.
 
-| `cam_day` rule | trigger events | tracks | incidents alone |
+| `cam_day` rule | trigger events | tracks | episodes alone |
 |---|---|---|---|
 | day_line_trucks_buses | 1 | 1 | 1 |
 | day_line_all_vehicles (comparison only) | 30 | 30 | 4 |
 | day_zone_right_lane | 25 | 23 | 4 |
 | **combined (comparison rule excluded)** | | | **4** |
 
-| `cam_night` rule | trigger events | tracks | incidents alone |
+| `cam_night` rule | trigger events | tracks | episodes alone |
 |---|---|---|---|
 | night_line_left_carriageway | 12 | 12 | 3 |
 | night_zone_right_carriageway | 24 | 24 | 3 |
 | **combined** | | | **3** |
 
-Both cameras fall below the 5-10 incidents target, and the incidents are not distinct events: the busy rules fire about once a second, so merged windows cover the whole clip and the 12 s cap alone decides where one incident ends and the next begins. Reproduce with `python -m pipeline.incidents preview --camera-id cam_day`.
+Both cameras fall below the 5-10 episodes target, and the episodes are not distinct events: the busy rules fire about once a second, so merged windows cover the whole clip and the 12 s cap alone decides where one episode ends and the next begins. The target was not met and the rules were deliberately left as they are. Reproduce with `python -m pipeline.incidents preview --camera-id cam_day`.
+
+## Report writer (Phase 3)
+`python -m pipeline.writer input --incident-id N` prints the exact JSON the writer would receive (no network). `python -m pipeline.writer draft --incident-id N` calls the model (needs `ANTHROPIC_API_KEY` in the environment; it is never written to a file) and stores a `reports` row plus one `report_statements` row per statement, status `draft`. (`--incident-id` takes an episode id.)
+- **Input**: per-episode events (id, kind, rule name, video seconds, UTC wall time, track id, class, confidence), and per-track summaries: `class_state`, `dominant_class`, `class_counts`, time span, image-space `direction` (8 directions such as `down_right_frame`, plus `little_movement` and `unknown`), and the ids of the track's events. No video, no images, no pixel boxes. `direction` is computed in code from the bbox centres of the track's first and last event in the episode (45-degree sectors; movement under half a box height is `little_movement`; both choices are mine, not tuned).
+- **Contract**: strict JSON array of `{"text", "event_ids"}`, exactly those two keys, non-empty `event_ids`, every id in the episode. Anything else (prose, fenced JSON, empty list, unknown id, truncated or refused output) is rejected and retried with the reason appended, at most 2 retries (3 attempts). Every attempt (raw text, tokens, latency, reason) is stored in `reports.raw_output`; if all fail the report has status `failed` and no statements. An exception from the API call aborts without retrying. The `audit_log` chain arrives in Phase 5.
+- **Wording rules** (in the prompt, version `writer-v1`): say "a vehicle" for any track that is not `stable`; counts, directions, class mix and time spans only from the events; never "incident". The prompt is a request, not a guarantee; the Phase 4 claim check is what verifies it.
+- **Model**: `REPORT_MODEL`, default `claude-opus-5-5` (a stronger and costlier choice than needed for this task; set `REPORT_MODEL=claude-sonnet-5-5` to compare). Opus 5.5 takes no sampling parameters, so only `REPORT_EFFORT` (default `medium`) is set. Refusal fallbacks are not enabled; a refusal is logged as a rejected attempt.
+- **Status**: tested with `FakeLLM` only. **No call to the real API has been made yet, so there are no token, latency, cost or quality numbers.**
 
 ## Known limits
+- Track `direction` is movement in the image, not in the world: camera pan or zoom is not compensated, and on a diagonal road a vehicle can read as `down_right_frame` or `right_frame`.
+- A writer input is large: for the 7 current episodes, 31-54 tracks and 165-294 events, 34-61 thousand characters of JSON each. Counting that many tracks is error-prone for a model; the Phase 4 check is what measures how often it goes wrong. Token counts are not measured until the first real call.
 - `docker-compose.yml` is **untested**: no Docker daemon was available in the dev environment. The Alembic migration was verified (up, down, up) against Postgres 16 from Homebrew instead.
 - The real YOLO + ByteTrack path has only been smoke-tested on a generated video (it ran, produced 0 events). **No run on real footage yet, so no detection or tracking quality is claimed.**
 - A track first seen already inside a zone does not fire `zone_entry`. An ID switch can fire it again or miss it.

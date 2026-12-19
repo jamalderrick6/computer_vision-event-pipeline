@@ -23,7 +23,9 @@ JSONType = JSON().with_variant(JSONB(), "postgresql")
 PK = BigInteger().with_variant(Integer(), "sqlite")
 
 EVENT_KINDS = ("track_seen", "first_seen", "last_seen", "line_crossing", "zone_entry")
-REPORT_STATUSES = ("draft", "checked", "approved", "rejected")
+# "failed" = the writer's output was rejected on every attempt (no statements); "rejected" is an
+# operator decision.
+REPORT_STATUSES = ("draft", "checked", "approved", "rejected", "failed")
 
 
 class Base(DeclarativeBase):
@@ -83,7 +85,7 @@ class Report(Base):
     __tablename__ = "reports"
     __table_args__ = (
         CheckConstraint(
-            "status in ('draft','checked','approved','rejected')", name="ck_reports_status"
+            "status in ('draft','checked','approved','rejected','failed')", name="ck_reports_status"
         ),
     )
     id: Mapped[int] = mapped_column(PK, primary_key=True, autoincrement=True)

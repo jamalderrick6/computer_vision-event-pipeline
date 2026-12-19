@@ -57,6 +57,32 @@ def summarize_track_classes(
     return out
 
 
+def track_direction(events: Iterable) -> tuple[str, list[int]]:
+    """Image-axis direction of one track from its first and last event (by video time), using bbox
+    centres. Returns (label, [first_event_id, last_event_id]).
+    Labels: down_frame, up_frame, left_frame, right_frame, and the diagonals down_right_frame,
+    down_left_frame, up_right_frame, up_left_frame (8 sectors of 45 degrees, image axes: x right,
+    y down), plus little_movement and unknown (fewer than two distinct times).
+    Needs .id .video_time_seconds .bbox ([x1, y1, x2, y2]). Pure; the claim check reuses it."""
+    obs = sorted(events, key=lambda e: (e.video_time_seconds, e.id))
+    if len(obs) < 2 or obs[0].video_time_seconds == obs[-1].video_time_seconds:
+        return "unknown", []
+    a, b = obs[0], obs[-1]
+    ax, ay = (a.bbox[0] + a.bbox[2]) / 2, (a.bbox[1] + a.bbox[3]) / 2
+    bx, by = (b.bbox[0] + b.bbox[2]) / 2, (b.bbox[1] + b.bbox[3]) / 2
+    dx, dy = bx - ax, by - ay
+    height = ((a.bbox[3] - a.bbox[1]) + (b.bbox[3] - b.bbox[1])) / 2
+    ids = [a.id, b.id]
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dist < config.DIRECTION_MIN_MOVE * height:
+        return "little_movement", ids
+    # A component counts when it is at least sin(22.5 deg) of the movement (45-degree sectors).
+    tol = 0.3827 * dist
+    vert = ("down" if dy > 0 else "up") if abs(dy) >= tol else ""
+    horiz = ("right" if dx > 0 else "left") if abs(dx) >= tol else ""
+    return "_".join(p for p in (vert, horiz) if p) + "_frame", ids
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pipeline.tracks")
     ap.add_argument("--camera-id", required=True)

@@ -210,12 +210,10 @@ def build_incidents(
     old = session.scalars(select(Incident).where(Incident.camera_id == camera_id)).all()
     if old:
         if not replace:
-            raise RuntimeError(
-                f"{len(old)} incidents already exist for {camera_id}; pass --replace"
-            )
+            raise RuntimeError(f"{len(old)} episodes already exist for {camera_id}; pass --replace")
         ids = [i.id for i in old]
         if session.scalars(select(Report.id).where(Report.incident_id.in_(ids))).first():
-            raise RuntimeError("cannot replace incidents that already have reports")
+            raise RuntimeError("cannot replace episodes that already have reports")
         session.execute(delete(IncidentEvent).where(IncidentEvent.incident_id.in_(ids)))
         session.execute(delete(Incident).where(Incident.id.in_(ids)))
         session.flush()
@@ -239,6 +237,10 @@ def build_incidents(
                 Event.video_time_seconds <= sp.end_s,
             )
         ):
+            # Comparison-only rule events stay in `events` but never belong to an episode, so the
+            # writer cannot see or cite them.
+            if ev.rule_name in skip:
+                continue
             if ev.clip_ref["path"] == sp.video_path:
                 session.add(IncidentEvent(incident_id=inc.id, event_id=ev.id))
         if make_clips:
@@ -296,25 +298,27 @@ def main(argv: list[str] | None = None) -> int:
                 tag = " [comparison only]" if r["comparison_only"] else ""
                 print(
                     f"  rule {name} ({r['type']}){tag}: trigger_events={r['trigger_events']} "
-                    f"tracks={r['tracks']} incidents_alone={r['incidents_alone']}"
+                    f"tracks={r['tracks']} episodes_alone={r['incidents_alone']}"
                 )
                 print(
                     f"      track dominant class: {r['dominant_class_of_tracks']}  "
                     f"class states: {r['class_states_of_tracks']}"
                 )
             print(
-                f"  combined incidents (comparison-only rules excluded): "
-                f"{res['combined_incidents']}"
+                f"  combined episodes (comparison-only rules excluded): {res['combined_incidents']}"
             )
             if res["combined_incl_comparison"] != res["combined_incidents"]:
-                print(f"  combined incl. comparison-only rules: {res['combined_incl_comparison']}")
+                print(
+                    "  combined episodes incl. comparison-only rules: "
+                    f"{res['combined_incl_comparison']}"
+                )
             for w in res["windows"]:
                 print(f"    {w[0]}-{w[1]}s  {w[2]}")
             return 0
         made = build_incidents(
             s, args.camera_id, rules, make_clips=not args.no_clips, replace=args.replace
         )
-        print(f"built {len(made)} incidents for {args.camera_id}")
+        print(f"built {len(made)} episodes for {args.camera_id}")
     return 0
 
 

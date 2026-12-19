@@ -1,6 +1,6 @@
 # incident-report-pipeline: PLAN
 
-Prototype of: video -> events -> incidents -> cited LLM draft -> claim check -> operator approval -> audit log.
+Prototype of: video -> events -> episodes -> cited LLM draft -> claim check -> operator approval -> audit log.
 Prototype only. No model training. No identity or face features. Every number published afterwards must come from a recorded run (see "Metrics policy").
 
 ## Environment findings (checked 2026-12-17)
@@ -35,7 +35,7 @@ Acceptance: `ruff check` and `pytest` run clean on the empty skeleton.
 - `Detector` protocol so tests inject a stub.
 - Acceptance: tiny generated fixture video plus stub detector fills `events` with the expected rows (test asserts exact counts). Real YOLO run on one of your videos is a manual step, and I report the actual event count.
 
-### Phase 2: incident assembly
+### Phase 2: episode assembly (stored in the `incidents` table)
 - `config/triggers.yaml`: per camera, a `line_crossing` rule (two points, direction optional, class filter) and a `zone_entry` rule (polygon, class filter). Window `before_s` and `after_s`.
 - Incident assembly reads the `line_crossing` / `zone_entry` events written at ingest. A trigger event creates an `incident` with `window_start` and `window_end`. Duplicate triggers within one window merge.
 - ffmpeg clip extraction per incident. `clip_ref` stores path plus start and end seconds only.
@@ -44,13 +44,16 @@ Acceptance: `ruff check` and `pytest` run clean on the empty skeleton.
 
 ### Phase 3: cited report draft
 - `LLMClient` interface, `AnthropicLLM` (key from env only), `FakeLLM`.
-- Writer input: structured events for one incident only (JSON). Never frames, never video.
+- Terminology: the unit is an **episode** (table name stays `incidents`); the two clips contain no real incidents, only ordinary traffic. The writer and the operator UI say "episode".
+- Writer input: structured events for one episode only (JSON), plus each track's class state (`stable` / `class_uncertain` / `insufficient_observations`) and image-axis direction. Never frames, never video, no pixel geometry.
+- The writer must say "a vehicle" for any non-stable track, and report counts, directions, class mix and time spans only from the events.
 - Output: strict JSON list of `{text, event_ids}`. Parse failure, empty list, a statement with empty `event_ids`, or `event_ids` not in the incident's event set all cause rejection. Bounded retry (2), and every attempt is logged.
 - Persist `reports` and `report_statements` with status `draft`.
 - Acceptance: FakeLLM tests for valid output, malformed JSON, missing ids, unknown ids.
 
 ### Phase 4: claim check
 Deterministic checks first. Each statement is `supported`, `unsupported` or `uncertain`, with a reason. An optional LLM check is off by default and labelled non-deterministic.
+A class statement about any non-stable track (`class_uncertain` or `insufficient_observations`) is `uncertain`, and the reason is shown to the operator.
 
 ### Phase 5: operator and audit
 Operator can edit, remove or approve. Flagged statements block approval until resolved. Approval locks the report as an immutable, numbered version. `audit_log` is append-only: a DB trigger blocks UPDATE and DELETE, and each row stores the hash of the previous row. Logs who did what, model, prompt version, event ids used, every edit. Tests prove updates and deletes fail and a tampered chain is detected.

@@ -201,3 +201,11 @@ def test_comparison_only_rules_build_no_incidents(session):
     assert res["rules"]["cmp"]["incidents_alone"] == 1 and res["rules"]["cmp"]["comparison_only"]
     assert res["combined_incidents"] == 1 and res["combined_incl_comparison"] == 2
     assert len(build_incidents(session, "c", rules, make_clips=False)) == 1
+    # the comparison rule's event is stored but is not a member of any episode
+    member_rules = {
+        e.rule_name
+        for e in session.scalars(
+            select(Event).join(IncidentEvent, IncidentEvent.event_id == Event.id)
+        )
+    }
+    assert member_rules == {"gate"}

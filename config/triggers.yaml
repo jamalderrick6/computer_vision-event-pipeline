@@ -1,16 +1,25 @@
-# Example only. Coordinates are pixels in the video frame; adjust to your footage.
+# Rules are evaluated on per-frame boxes at ingest (python -m pipeline.ingest), so changing a rule
+# means re-ingesting with --replace. Coordinates are pixels in the ORIGINAL video frame
+# (use `python -m pipeline.frame` to get gridded stills).
+#
+# class_groups: "vehicle" (car, truck, bus, motorcycle) is built in. The detector re-labels one
+# vehicle between these classes from frame to frame, so rules match the group, never one label.
+# class_groups:
+#   heavy: [truck, bus]
+#
+# incident: window before/after a trigger. Overlapping windows merge into ONE incident; a merged
+# incident never exceeds max_incident_s (a new one starts, overlapping so context is kept).
 cameras:
-  cam1:
-    incident:
-      before_s: 5
-      after_s: 5
+  cam1:          # example only
+    incident: {before_s: 3, after_s: 3, max_incident_s: 12}
     rules:
       - name: gate_line
         type: line_crossing
         points: [[100, 200], [500, 200]]
-        classes: [person]
+        classes: [vehicle]
         direction: any          # any | positive | negative
       - name: yard_zone
         type: zone_entry
         polygon: [[100, 100], [400, 100], [400, 300], [100, 300]]
-        classes: [person]
+        classes: [vehicle]
+  # cam_day / cam_night: waiting for line and zone coordinates (not guessed).

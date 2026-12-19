@@ -18,16 +18,32 @@ class Rule:
     direction: str = "any"  # line only: any | positive | negative
 
 
+# Detector labels flip between these on one physical vehicle, so rules match the group, not a label.
+DEFAULT_CLASS_GROUPS = {"vehicle": ("car", "truck", "bus", "motorcycle")}
+
+
 @dataclass(frozen=True)
 class CameraRules:
     rules: tuple[Rule, ...] = ()
-    before_s: float = 5.0
-    after_s: float = 5.0
+    before_s: float = 3.0
+    after_s: float = 3.0
+    max_incident_s: float = 12.0  # a merged incident never grows past this; a new one starts
+
+
+def expand_classes(names, groups: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    out: list[str] = []
+    for n in names:
+        for c in groups.get(n, (n,)):
+            if c not in out:
+                out.append(c)
+    return tuple(out)
 
 
 def load_rules(path: str) -> dict[str, CameraRules]:
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
+    groups = {k: tuple(v) for k, v in DEFAULT_CLASS_GROUPS.items()}
+    groups.update({k: tuple(v) for k, v in (raw.get("class_groups") or {}).items()})
     out: dict[str, CameraRules] = {}
     for cam_id, cfg in (raw.get("cameras") or {}).items():
         rules = []
@@ -43,15 +59,17 @@ def load_rules(path: str) -> dict[str, CameraRules]:
                 Rule(
                     name=r["name"],
                     type=r["type"],
-                    classes=tuple(r.get("classes", [])),
+                    classes=expand_classes(r.get("classes", []), groups),
                     points=pts,
                     direction=r.get("direction", "any"),
                 )
             )
         inc = cfg.get("incident", {})
-        out[cam_id] = CameraRules(
-            tuple(rules), float(inc.get("before_s", 5)), float(inc.get("after_s", 5))
-        )
+        before, after = float(inc.get("before_s", 3)), float(inc.get("after_s", 3))
+        max_s = float(inc.get("max_incident_s", 12))
+        if max_s < before + after:
+            raise ValueError(f"{cam_id}: max_incident_s ({max_s}) < before_s + after_s")
+        out[cam_id] = CameraRules(tuple(rules), before, after, max_s)
     return out
 
 

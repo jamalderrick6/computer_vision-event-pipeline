@@ -35,12 +35,21 @@ uv run python -m pipeline.frame --video data/videos/day_clip.mp4 --at 3 --at 13 
 uv run python -m pipeline.ingest --video data/videos/day_clip.mp4 --camera-id cam_day --vid-stride 2 --replace
 ```
 
+## Triggers and incidents
+- Rules use a **vehicle class group** (car, truck, bus, motorcycle), because the detector re-labels one vehicle between them.
+- An incident is a window of 3 s before and 3 s after a trigger event. Overlapping windows merge into one incident, which is capped at `max_incident_s` (12 s by default, my choice) so busy traffic does not become one giant incident. When the cap forces a split, the second window overlaps the first.
+- Incident count is whatever the geometry produces. It is **not** capped or tuned artificially; adjust the line, zone or direction in `config/triggers.yaml` and re-ingest.
+- `python -m pipeline.incidents preview --camera-id cam_day` prints, per rule, the trigger events, distinct tracks and incidents that rule yields alone, plus the combined count. It writes nothing.
+- Incident clips are re-encoded by ffmpeg to at most 1280 px wide, so pixel coordinates in a clip are not the original frame's coordinates.
+- Statements use each track's **most frequent class** (`pipeline/tracks.py`). A track is **class-uncertain** when that class covers under 75% of its per-second observations (`CLASS_MIN_SHARE`, a starting value, not tuned). The claim check (Phase 4) will mark a class statement `uncertain` for such tracks.
+
 ## Known limits
 - `docker-compose.yml` is **untested**: no Docker daemon was available in the dev environment. The Alembic migration was verified (up, down, up) against Postgres 16 from Homebrew instead.
 - The real YOLO + ByteTrack path has only been smoke-tested on a generated video (it ran, produced 0 events). **No run on real footage yet, so no detection or tracking quality is claimed.**
 - A track first seen already inside a zone does not fire `zone_entry`. An ID switch can fire it again or miss it.
 - `line_crossing` uses the bbox centre between consecutive frames; a detection gap spanning the line can miss a crossing.
 - `--vid-stride 2` processes every second frame. Line crossings are tested between processed frames only, so fast movers have a larger gap than at stride 1. Timestamps still use the original frame index.
+- Class-uncertainty is measured from one observation per track per second. On the ingested clips (stride 2) `cam_day` has 10 of 105 tracks below the 75% share (7 of the 56 with at least 3 observations) and `cam_night` 1 of 69 (0 of 39). Many day flags are 2-observation tracks at exactly 50%, so short tracks are noisy.
 - Night clip is a hard case (see Data). No detection or tracking quality has been measured on either clip yet; the event counts say what the model produced, not what was there.
 - Per-track class labels can change over a track's life (the detector re-labels car/truck/bus between frames), so "events by class" counts are detector output, not ground truth.
 - Ultralytics is AGPL-3.0; fine for a prototype, check before any service deployment.

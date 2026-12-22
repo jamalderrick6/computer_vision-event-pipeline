@@ -262,3 +262,172 @@ def test_unparseable_llm_check_leaves_deterministic_status(ctx):
         select(ReportStatement).where(ReportStatement.report_id == rep.id)
     ).all()
     assert st.check_status == SUPPORTED and "unparseable" in st.check_reason
+
+
+# --- fixes after the first real runs (reports 1 and 2, episode 11) -------------------------------
+from datetime import UTC, datetime, timedelta  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from pipeline.tracks import STABLE, TrackClass  # noqa: E402
+
+_T0 = datetime(2026, 12, 19, 9, 0, 0, tzinfo=UTC)
+
+
+def _pure(events):
+    """events: [(event id, track id, video time, rule)] -> chk(text, ids) with all tracks stable
+    cars. Pure, no database."""
+    members = {
+        i: SimpleNamespace(
+            id=i,
+            track_id=t,
+            video_time_seconds=v,
+            wall_time=_T0 + timedelta(seconds=v),
+            rule_name=r,
+            cls="car",
+            kind="zone_entry",
+            bbox=[0, 0, 10, 10],
+        )
+        for i, t, v, r in events
+    }
+    tcs = {t: TrackClass(t, "car", 1.0, 5, 0, {"car": 5}, STABLE) for t in {e[1] for e in events}}
+    return lambda text, ids: check_statement(text, ids, members, tcs)
+
+
+# The real zone_entry events cited by report 2, statement 3 (ids, tracks and times from the DB).
+_ZONE = [
+    (2689, 259, 21.36, "day_zone_right_lane"),
+    (2692, 278, 21.92, "day_zone_right_lane"),
+    (2718, 276, 22.72, "day_zone_right_lane"),
+    (2744, 316, 24.0, "day_zone_right_lane"),
+    (2787, 334, 25.84, "day_zone_right_lane"),
+    (2809, 385, 26.4, "day_zone_right_lane"),
+    (2830, 322, 27.12, "day_zone_right_lane"),
+]
+_ZONE_IDS = [e[0] for e in _ZONE]
+_REPORT2_S3 = (
+    "7 tracked vehicles entered zone day_zone_right_lane between 21.36 s and 27.12 s, "
+    "a span of 5.76 s."
+)
+
+
+def test_duration_phrase_is_checked_against_cited_event_times_not_as_a_timestamp():
+    chk = _pure(_ZONE)
+    s, why = chk(_REPORT2_S3, _ZONE_IDS)  # 27.12 - 21.36 = 5.76
+    assert s == SUPPORTED, why
+    assert "duration 5.76 s matches the cited events' span 5.76 s" in why
+    assert "21.36 s matches a cited event" in why and "27.12 s matches a cited event" in why
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "a span of 5.76 s",
+        "The entries lasted 5.76 s",
+        "over a period of 5.76 s",
+        "for 5.76 s",
+        "The first and last entries were 5.76 seconds apart",
+    ],
+)
+def test_duration_phrases_all_verify_as_a_difference(phrase):
+    chk = _pure(_ZONE)
+    s, why = chk(f"{phrase}.", [2689, 2830])
+    assert s == SUPPORTED and "duration 5.76 s" in why, why
+    s, why = chk(phrase.replace("5.76", "6.5") + ".", [2689, 2830])
+    assert s == UNSUPPORTED and "duration of 6.5 s" in why and "span 5.76 s" in why, why
+
+
+def test_duration_tolerance_is_0_06_s():
+    chk = _pure(_ZONE)
+    assert status(chk("a span of 5.82 s.", [2689, 2830])) == SUPPORTED  # 0.06 off
+    assert status(chk("a span of 5.83 s.", [2689, 2830])) == UNSUPPORTED  # 0.07 off
+
+
+def test_duration_with_one_cited_time_is_uncertain():
+    chk = _pure(_ZONE)
+    s, why = chk("The entry lasted 3.0 s.", [2689])
+    assert s == UNCERTAIN and "fewer than two distinct cited event times" in why
+
+
+@pytest.mark.parametrize(
+    ("text", "ids", "expected"),
+    [
+        (
+            "Tracked vehicle 259 entered zone day_zone_right_lane at video_s 21.36.",
+            [2689],
+            SUPPORTED,
+        ),
+        (
+            "Tracked vehicle 316 entered zone day_zone_right_lane at video_s 24.0.",
+            [2744],
+            SUPPORTED,
+        ),
+        # a wrong video_s is now caught instead of being ignored
+        (
+            "Tracked vehicle 259 entered zone day_zone_right_lane at video_s 22.0.",
+            [2689],
+            UNSUPPORTED,
+        ),
+        ("Tracked vehicle 259 entered zone day_zone_right_lane at 21.36 s.", [2689], SUPPORTED),
+        ("Tracked vehicle 259 entered zone day_zone_right_lane at 22.0 s.", [2689], UNSUPPORTED),
+    ],
+)
+def test_video_s_and_plain_seconds_are_parsed_the_same_way(text, ids, expected):
+    s, why = _pure(_ZONE)(text, ids)
+    assert s == expected, why
+
+
+def test_video_s_range_checks_both_ends():
+    chk = _pure(_ZONE)
+    s, why = chk("Seen from video_s 21.36 to 27.12.", [2689, 2830])
+    assert s == SUPPORTED, why
+    assert "video_s 21.36 matches" in why and "27.12 s matches" in why
+    s, why = chk("Seen from video_s 21.36 to 28.0.", [2689, 2830])  # second end is wrong
+    assert s == UNSUPPORTED and "28 s" in why, why
+    assert status(chk("Seen from 21.36 to 27.12 s.", [2689, 2830])) == SUPPORTED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tracked vehicle 259 entered zone day_zone_right_lane at video_s twenty-one.",
+        "Tracked vehicle 259 entered zone day_zone_right_lane at 21360 ms.",
+        "Tracked vehicle 259 entered zone day_zone_right_lane at 0:21.",
+        "Tracked vehicle 259 entered zone day_zone_right_lane at frame 534.",
+        "Tracked vehicle 259 entered zone day_zone_right_lane at about 21.36.",
+        "Tracked vehicle 259 entered zone day_zone_right_lane at 21.36 and again at 22.4.",
+    ],
+)
+def test_unparsed_time_like_text_makes_the_statement_uncertain_not_supported(text):
+    s, why = _pure(_ZONE)(text, [2689])
+    # the rule and track are fine, so only the unparsed token can move it off "supported"
+    assert s == UNCERTAIN, why
+    assert "cannot parse" in why
+
+
+def test_numbers_that_are_not_times_do_not_trigger_the_unparsed_rule():
+    chk = _pure(_ZONE)
+    s, why = chk("2 tracked vehicles entered zone day_zone_right_lane.", [2689, 2692])
+    assert s == SUPPORTED, why
+    s, why = chk("Between 1 and 2 tracked vehicles entered zone day_zone_right_lane.", [2689])
+    assert "cannot parse" not in why
+
+
+def test_distinct_count_with_few_cited_tracks_stays_uncertain():
+    # report 1, statement 1: "32 distinct tracked vehicles" cited with two event ids
+    chk = _pure(_ZONE)
+    text = (
+        "The episode window covers video_s 21.36 to 27.12 across the cited events, "
+        "and 32 distinct tracked vehicles appear in it."
+    )
+    s, why = chk(text, [2689, 2830])
+    assert s == UNCERTAIN, why
+    assert "states 32 distinct" in why and "cover only 2 tracks" in why
+    assert "verified: time" in why  # the time claims were still checked and verified
+
+
+def test_distinct_count_matching_the_cited_tracks_is_supported():
+    chk = _pure(_ZONE)
+    s, why = chk("2 distinct tracked vehicles appear.", [2689, 2830])
+    assert s == SUPPORTED, why
+    # a smaller claim than cited is not upgraded either
+    assert status(chk("1 distinct tracked vehicle appears.", [2689, 2830])) == UNCERTAIN

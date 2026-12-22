@@ -66,7 +66,7 @@ RE_FRAME = re.compile(r"((?:\S+\s+){0,8})\bframe\b")
 RE_SECONDS = re.compile(r"(?<![\w.:])(\d+(?:\.(\d+))?)\s*(?:s|sec|secs|second|seconds)\b(?!\w)")
 RE_WALL = re.compile(r"\b(\d{1,2}):(\d{2}):(\d{2}(?:\.(\d+))?)\s*(?:z|utc)?(?!\w)", re.I)
 RE_DURATION_BEFORE = re.compile(
-    r"\b(for|lasting|over|spanning|duration of|within|took|period of)\s+$"
+    r"\b(for|lasting|lasted|over|spanning|spans?|span of|duration of|within|took|period of)\s+$"
 )
 RE_AMBIGUOUS_BEFORE = re.compile(r"\b(first|last|next|previous)\s+$")
 DENY = re.compile(
@@ -294,6 +294,94 @@ def _check_direction(clean, by_track):
     return out
 
 
+_NOUN_WORDS = (
+    r"(?:tracked\s+|distinct\s+)*"
+    r"(?:vehicles?|tracks?|cars?|trucks?|buses|bus|motorcycles?|events?|times|%|percent)"
+)
+RE_NOUN_AFTER = re.compile(rf"\s*(?:(?:to|and|-)\s*\d+(?:\.\d+)?\s*)?{_NOUN_WORDS}")
+RE_DURATION_AFTER = re.compile(r"\s*,?\s*(apart|long|in duration)\b")
+DURATION_TOL_S = 0.06  # a duration stated to 1-2 decimals; coarser statements get half a unit
+RE_VIDEO_S = re.compile(r"\bvideo_s\s*[:=]?\s*(\d+(?:\.(\d+))?)(?![\w:])")
+RE_RANGE_PRE = re.compile(
+    r"(?<![\w.:])(\d+(?:\.(\d+))?)\s+(?:to|and|until|through)\s+(\d+(?:\.(\d+))?)"
+    r"\s*(?:s|sec|secs|second|seconds)\b(?!\w)"
+)
+RE_RANGE_CONT = re.compile(
+    r"\s*(?:to|and|until|through|-|\u2013|\u2014)\s+(\d+(?:\.(\d+))?)"
+    r"\s*(?:s|sec|secs|second|seconds)?(?![\w:])"
+)
+# Time-like tokens the checker does not verify; each makes the statement uncertain.
+RE_VIDEO_S_BARE = re.compile(r"\bvideo_s\b")
+RE_OTHER_UNIT = re.compile(
+    r"(?<![\w.:])\d+(?:\.\d+)?\s*(?:ms|msecs?|milliseconds?|mins?|minutes?|hrs?|hours?|frames?)\b"
+    r"|\bframes?\s+\d+"
+)
+RE_CLOCKISH = re.compile(r"(?<![\w.:])\d{1,3}:\d{2}(?::\d{2})?(?:\.\d+)?(?![\w:])")
+RE_AFTER_TIME_WORD = re.compile(
+    r"\b(?:at|around|about|by|from|until|till|after|before|since|between|during)\s+"
+    r"(\d+(?:\.\d+)?)(?![\w:])"
+)
+RE_BARE_DECIMAL = re.compile(r"(?<![\w.:])\d+\.\d+(?![\w.:])")
+
+
+def _parse_unit_times(text: str):
+    """Finds point-in-time and duration tokens. Returns (tokens, leftover) where each token is
+    (value, decimals, label, is_duration, before_ctx) and leftover is the text with every parsed
+    token blanked out (so the caller can look for time-like text that was NOT parsed)."""
+    toks: dict[int, tuple] = {}
+    spans: list[tuple[int, int]] = []
+
+    def point(pos, value, d, label, ctx):
+        toks.setdefault(pos, (value, d, label, ctx))
+
+    def continuation(end):
+        c = RE_RANGE_CONT.match(text, end)
+        if c and not RE_NOUN_AFTER.match(text, c.end(1)):
+            point(
+                c.start(1), float(c.group(1)), len(c.group(2) or ""), f"{float(c.group(1)):g} s", ""
+            )
+            spans.append((c.start(), c.end()))
+
+    for m in RE_RANGE_PRE.finditer(text):
+        point(m.start(1), float(m.group(1)), len(m.group(2) or ""), f"{float(m.group(1)):g} s", "")
+        point(m.start(3), float(m.group(3)), len(m.group(4) or ""), f"{float(m.group(3)):g} s", "")
+        spans.append((m.start(), m.end()))
+    for m in RE_VIDEO_S.finditer(text):
+        v = float(m.group(1))
+        point(m.start(1), v, len(m.group(2) or ""), f"video_s {v:g}", "")
+        spans.append((m.start(), m.end()))
+        continuation(m.end())
+    durations: dict[int, bool] = {}
+    for m in RE_SECONDS.finditer(text):
+        v = float(m.group(1))
+        before = text[max(0, m.start() - 22) : m.start()]
+        point(m.start(1), v, len(m.group(2) or ""), f"{v:g} s", before)
+        durations.setdefault(m.start(1), bool(RE_DURATION_AFTER.match(text, m.end())))
+        spans.append((m.start(), m.end()))
+        continuation(m.end())
+    leftover = text
+    for a, b in spans:
+        leftover = leftover[:a] + " " * (b - a) + leftover[b:]
+    out = [
+        (v, d, label, ctx, durations.get(pos, False))
+        for pos, (v, d, label, ctx) in sorted(toks.items())
+    ]
+    return out, leftover
+
+
+def _unparsed_time_tokens(leftover: str) -> list[str]:
+    found: list[str] = []
+    for rx in (RE_VIDEO_S_BARE, RE_OTHER_UNIT, RE_CLOCKISH):
+        found += [m.group(0).strip() for m in rx.finditer(leftover)]
+    for m in RE_AFTER_TIME_WORD.finditer(leftover):
+        if not RE_NOUN_AFTER.match(leftover, m.end(1)):
+            found.append(m.group(0).strip())
+    for m in RE_BARE_DECIMAL.finditer(leftover):
+        if not any(m.group(0) in f for f in found):
+            found.append(m.group(0))
+    return found
+
+
 def _check_times(text, cited):
     out: list[Finding] = []
     vtimes = [e.video_time_seconds for e in cited]
@@ -317,20 +405,28 @@ def _check_times(text, cited):
                 )
             )
     text_wo_wall = RE_WALL.sub(" ", text)
-    for m in RE_SECONDS.finditer(text_wo_wall):
-        value, d = float(m.group(1)), len(m.group(2) or "")
-        before = text_wo_wall[max(0, m.start() - 22) : m.start()]
+    tokens, leftover = _parse_unit_times(text_wo_wall)
+    for value, d, label, before, is_after_duration in tokens:
         if RE_AMBIGUOUS_BEFORE.search(before):
             out.append(
                 Finding(
                     "time",
                     UNCERTAIN,
-                    f"'{m.group(0)}' is relative to something the events do not define",
+                    f"'{label}' is relative to something the events do not define",
                 )
             )
-        elif RE_DURATION_BEFORE.search(before):
-            tol = 0.5 * 10 ** (-d) + 2 * ROUNDING_SLACK_S
-            if abs(value - span) <= tol:
+        elif is_after_duration or RE_DURATION_BEFORE.search(before):
+            tol = max(DURATION_TOL_S, 0.5 * 10 ** (-d))
+            if len(set(vtimes)) < 2:
+                out.append(
+                    Finding(
+                        "time",
+                        UNCERTAIN,
+                        f"states a duration of {value:g} s but fewer than two distinct cited "
+                        "event times exist to measure it",
+                    )
+                )
+            elif abs(value - span) <= tol:
                 out.append(
                     Finding(
                         "time",
@@ -349,7 +445,7 @@ def _check_times(text, cited):
         else:
             tol = 0.5 * 10 ** (-d) + ROUNDING_SLACK_S
             if any(abs(value - t) <= tol for t in vtimes):
-                out.append(Finding("time", SUPPORTED, f"{value:g} s matches a cited event"))
+                out.append(Finding("time", SUPPORTED, f"{label} matches a cited event"))
             else:
                 out.append(
                     Finding(
@@ -359,6 +455,44 @@ def _check_times(text, cited):
                         f"event (cited times {min(vtimes):.2f}-{max(vtimes):.2f} s)",
                     )
                 )
+    unparsed = _unparsed_time_tokens(leftover)
+    if unparsed:
+        shown = ", ".join(f"'{t}'" for t in unparsed)
+        out.append(
+            Finding(
+                "time",
+                UNCERTAIN,
+                f"time-like text the checker cannot parse was not verified: {shown}",
+            )
+        )
+    return out
+
+
+_RE_DISTINCT = re.compile(
+    rf"\b{_NUM}\s+(?:distinct|different|unique|separate)\s+(?:tracked\s+)?{_NOUN}\b"
+)
+
+
+def _check_distinct(clean, tids, tcs):
+    """'N distinct vehicles' is a claim about the whole window. The citation only proves the tracks
+    it covers, so anything but an exact match with the cited tracks stays uncertain."""
+    out: list[Finding] = []
+    k = len(tids)
+    for m in _RE_DISTINCT.finditer(clean):
+        n, noun = _num(m.group(1)), m.group(2)
+        cls = _noun_class(noun)
+        have = k if cls is None else len([t for t in tids if tcs[t].dominant == cls])
+        if n == have:
+            out.append(Finding("count", SUPPORTED, f"{n} distinct tracks cited, as stated"))
+        else:
+            out.append(
+                Finding(
+                    "count",
+                    UNCERTAIN,
+                    f"states {n} distinct {noun} but the cited events cover only {have} "
+                    "tracks; a whole-window distinct count cannot be verified from the citation",
+                )
+            )
     return out
 
 
@@ -407,6 +541,7 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
 
     count_findings, of_form = _check_counts(clean, tids, tcs)
     findings += count_findings
+    findings += _check_distinct(clean, tids, tcs)
     if not of_form:
         findings += _check_class(clean, tids, tcs)
     findings += _check_direction(clean, by_track)

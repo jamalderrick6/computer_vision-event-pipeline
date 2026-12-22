@@ -9,6 +9,8 @@ from pipeline.claimcheck import (
     UNSUPPORTED,
     check_report,
     check_statement,
+    cited_track_coverage,
+    replay_report,
 )
 from pipeline.llm import FakeLLM
 from pipeline.models import Event, IncidentEvent, Report, ReportStatement
@@ -54,10 +56,14 @@ def test_correct_statement_is_supported_with_reasons(ctx):
 @pytest.mark.parametrize(
     ("text", "which", "expected"),
     [
-        ("Three tracked vehicles moved down the frame.", "t1", UNSUPPORTED),  # 3 > 1 track cited
-        ("3 tracked vehicles were seen.", "t1", UNSUPPORTED),
-        ("One tracked vehicle was seen.", "t1+t2", UNCERTAIN),  # cites 2 tracks, says 1
-        ("Two tracked vehicles were seen.", "t1+t2", SUPPORTED),
+        # an unqualified count is an episode-wide claim: the fixture episode has exactly 3 tracks
+        ("Three tracked vehicles moved down the frame.", "t1", UNSUPPORTED),  # 1 moves down
+        ("3 tracked vehicles were seen.", "t1", SUPPORTED),  # true for the episode; citation is t1
+        ("One tracked vehicle was seen.", "t1+t2", UNSUPPORTED),  # episode has 3, not 1
+        ("Two tracked vehicles were seen.", "t1+t2", UNSUPPORTED),  # 2 cited, but the episode has 3
+        # subset phrasing is judged on the cited tracks only, never against the episode total
+        ("At least two tracked vehicles were seen.", "t1+t2", SUPPORTED),
+        ("At least three tracked vehicles were seen.", "t1+t2", UNCERTAIN),  # cited tracks show 2
     ],
 )
 def test_counts(ctx, text, which, expected):
@@ -82,16 +88,20 @@ def test_class_checks_stable_vs_mismatch_vs_non_stable(ctx):
     assert status(chk("A vehicle moved right in the frame.", [t2[0], t2[-1]])) == SUPPORTED
 
 
-def test_n_of_m_class_mix_counts_stable_tracks_only(ctx):
-    chk, t1, t2, *_ = ctx
-    ids = t1[:2] + t2[:2]
+def test_n_of_m_class_mix_is_checked_against_the_episode(ctx):
+    chk, t1, t2, t3, *_ = ctx
+    ids = t1[:2] + t2[:2] + t3[:1]  # all three tracks of the episode
+    s, why = chk("1 of the 3 tracked vehicles was consistently classified as a car.", ids)
+    assert s == SUPPORTED, why  # t1 is the only stable car; t2 class_uncertain, t3 insufficient
+    s, why = chk("2 of the 3 tracked vehicles were consistently classified as cars.", ids)
+    assert s == UNSUPPORTED and "episode has 1 stable car tracks, statement says 2" in why
+    # M is the episode total, not the number of tracks the statement happens to cite
     s, why = chk("1 of the 2 tracked vehicles was consistently classified as a car.", ids)
-    assert s == SUPPORTED, why  # t1 stable car; t2 is class_uncertain so not counted
-    s, why = chk("2 of the 2 tracked vehicles were consistently classified as cars.", ids)
-    assert s == UNSUPPORTED and "only 1" in why
-    # M larger than the tracks cited overstates the evidence; M smaller means the citation is broad
-    assert status(chk("1 of the 3 tracked vehicles were cars.", ids)) == UNSUPPORTED
-    assert status(chk("1 of the 1 tracked vehicles was a car.", ids)) == UNCERTAIN
+    assert s == UNSUPPORTED and "episode has 3 tracks, statement says 2" in why
+    # without "consistently", the 2 tracks with an unreliable class might also be cars: 1 to 3
+    s, why = chk("2 of the 3 tracked vehicles were cars.", ids)
+    assert s == UNCERTAIN and "class is not reliable" in why
+    assert status(chk("4 of the 3 tracked vehicles were cars.", ids)) == UNSUPPORTED
 
 
 def test_direction(ctx):
@@ -212,7 +222,13 @@ def test_check_report_stores_status_and_reason(ctx):
         "supported": 1,
         "unsupported": 1,
         "uncertain": 1,
+        # statements cite t1's events only (events of 1 of the episode's 3 tracks)
+        "cited_tracks": 1,
+        "episode_tracks": 3,
+        "cited_track_coverage": 0.3333,
     }
+    assert rep.raw_output["claim_check"]["cited_track_coverage"] == 0.3333  # stored with the report
+    assert rep.raw_output["input"] == {"events": [], "tracks": []}  # existing keys are kept
     assert rep.status == "checked"
     sts = session.scalars(select(ReportStatement).order_by(ReportStatement.position)).all()
     assert [s.check_status for s in sts] == [SUPPORTED, UNSUPPORTED, UNCERTAIN]
@@ -406,28 +422,53 @@ def test_unparsed_time_like_text_makes_the_statement_uncertain_not_supported(tex
 
 def test_numbers_that_are_not_times_do_not_trigger_the_unparsed_rule():
     chk = _pure(_ZONE)
-    s, why = chk("2 tracked vehicles entered zone day_zone_right_lane.", [2689, 2692])
+    s, why = chk("7 tracked vehicles entered zone day_zone_right_lane.", _ZONE_IDS)
     assert s == SUPPORTED, why
     s, why = chk("Between 1 and 2 tracked vehicles entered zone day_zone_right_lane.", [2689])
     assert "cannot parse" not in why
 
 
-def test_distinct_count_with_few_cited_tracks_stays_uncertain():
-    # report 1, statement 1: "32 distinct tracked vehicles" cited with two event ids
+def test_distinct_count_is_compared_with_the_episode_not_the_citation():
+    # report 1, statement 1 pattern: "32 distinct tracked vehicles" cited with two event ids. The
+    # fixture episode has 7 tracks, so the claim is unsupported, with the true figure in the reason.
     chk = _pure(_ZONE)
     text = (
         "The episode window covers video_s 21.36 to 27.12 across the cited events, "
         "and 32 distinct tracked vehicles appear in it."
     )
     s, why = chk(text, [2689, 2830])
-    assert s == UNCERTAIN, why
-    assert "states 32 distinct" in why and "cover only 2 tracks" in why
+    assert s == UNSUPPORTED, why
+    assert "episode has 7 tracks, statement says 32" in why
     assert "verified: time" in why  # the time claims were still checked and verified
 
 
-def test_distinct_count_matching_the_cited_tracks_is_supported():
+def test_distinct_count_matching_the_episode_is_supported_even_with_few_citations():
     chk = _pure(_ZONE)
-    s, why = chk("2 distinct tracked vehicles appear.", [2689, 2830])
+    s, why = chk("7 distinct tracked vehicles appear.", [2689, 2830])
     assert s == SUPPORTED, why
-    # a smaller claim than cited is not upgraded either
-    assert status(chk("1 distinct tracked vehicle appears.", [2689, 2830])) == UNCERTAIN
+    assert status(chk("6 distinct tracked vehicles appear.", _ZONE_IDS)) == UNSUPPORTED
+
+
+def test_cited_track_coverage_is_distinct_cited_tracks_over_episode_tracks(ctx):
+    _, t1, t2, t3, session, inc = ctx
+    rep = _report(session, inc, [("a", t1[:2]), ("b", t2[:1]), ("c", t1[:1])])
+    assert cited_track_coverage(session, rep.id) == {
+        "cited_tracks": 2,
+        "episode_tracks": 3,
+        "cited_track_coverage": 0.6667,
+    }
+    rep2 = _report(session, inc, [("a", t1[:1] + t2[:1] + t3[:1])])
+    assert cited_track_coverage(session, rep2.id)["cited_track_coverage"] == 1.0
+
+
+def test_replay_is_read_only_and_reports_old_vs_new(ctx):
+    _, t1, _, _, session, inc = ctx
+    rep = _report(session, inc, [("3 tracked vehicles were seen.", t1[:1])])
+    st = session.scalars(select(ReportStatement).where(ReportStatement.report_id == rep.id)).one()
+    st.check_status, st.check_reason = UNSUPPORTED, "old reason"
+    session.flush()
+    rows = replay_report(session, rep.id)
+    assert [(r["stored"], r["new"]) for r in rows] == [(UNSUPPORTED, SUPPORTED)]
+    session.refresh(st)
+    assert (st.check_status, st.check_reason) == (UNSUPPORTED, "old reason")  # nothing written
+    assert session.get(Report, rep.id).status == "draft"

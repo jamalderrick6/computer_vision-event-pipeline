@@ -325,48 +325,58 @@ RE_BARE_DECIMAL = re.compile(r"(?<![\w.:])\d+\.\d+(?![\w.:])")
 
 
 def _parse_unit_times(text: str):
-    """Finds point-in-time and duration tokens. Returns (tokens, leftover) where each token is
-    (value, decimals, label, is_duration, before_ctx) and leftover is the text with every parsed
-    token blanked out (so the caller can look for time-like text that was NOT parsed)."""
-    toks: dict[int, tuple] = {}
+    """Finds point-in-time and duration tokens. Returns (tokens, leftover, ranges): each token is
+    (value, decimals, label, before_ctx, is_duration_by_suffix, in_range); leftover is the text
+    with every parsed token blanked out (so the caller can look for time-like text that was NOT
+    parsed, or read counts without the numbers that were times); ranges are (low, high, decimals)
+    for 'X to Y' / 'between X and Y' pairs."""
+    toks: dict[int, list] = {}
     spans: list[tuple[int, int]] = []
+    ranges: list[tuple[float, float, int]] = []
 
-    def point(pos, value, d, label, ctx):
-        toks.setdefault(pos, (value, d, label, ctx))
+    def point(pos, value, d, label, ctx, in_range=False):
+        if pos in toks:
+            toks[pos][4] = toks[pos][4] or in_range
+        else:
+            toks[pos] = [value, d, label, ctx, in_range]
 
-    def continuation(end):
+    def continuation(end, first_pos, first_value, first_d):
         c = RE_RANGE_CONT.match(text, end)
         if c and not RE_NOUN_AFTER.match(text, c.end(1)):
-            point(
-                c.start(1), float(c.group(1)), len(c.group(2) or ""), f"{float(c.group(1)):g} s", ""
-            )
+            v, d = float(c.group(1)), len(c.group(2) or "")
+            point(c.start(1), v, d, f"{v:g} s", "", True)
+            toks[first_pos][4] = True
+            ranges.append((min(first_value, v), max(first_value, v), min(first_d, d)))
             spans.append((c.start(), c.end()))
 
     for m in RE_RANGE_PRE.finditer(text):
-        point(m.start(1), float(m.group(1)), len(m.group(2) or ""), f"{float(m.group(1)):g} s", "")
-        point(m.start(3), float(m.group(3)), len(m.group(4) or ""), f"{float(m.group(3)):g} s", "")
+        v1, d1 = float(m.group(1)), len(m.group(2) or "")
+        v2, d2 = float(m.group(3)), len(m.group(4) or "")
+        point(m.start(1), v1, d1, f"{v1:g} s", "", True)
+        point(m.start(3), v2, d2, f"{v2:g} s", "", True)
+        ranges.append((min(v1, v2), max(v1, v2), min(d1, d2)))
         spans.append((m.start(), m.end()))
     for m in RE_VIDEO_S.finditer(text):
-        v = float(m.group(1))
-        point(m.start(1), v, len(m.group(2) or ""), f"video_s {v:g}", "")
+        v, d = float(m.group(1)), len(m.group(2) or "")
+        point(m.start(1), v, d, f"video_s {v:g}", "")
         spans.append((m.start(), m.end()))
-        continuation(m.end())
+        continuation(m.end(), m.start(1), v, d)
     durations: dict[int, bool] = {}
     for m in RE_SECONDS.finditer(text):
-        v = float(m.group(1))
+        v, d = float(m.group(1)), len(m.group(2) or "")
         before = text[max(0, m.start() - 22) : m.start()]
-        point(m.start(1), v, len(m.group(2) or ""), f"{v:g} s", before)
+        point(m.start(1), v, d, f"{v:g} s", before)
         durations.setdefault(m.start(1), bool(RE_DURATION_AFTER.match(text, m.end())))
         spans.append((m.start(), m.end()))
-        continuation(m.end())
+        continuation(m.end(), m.start(1), v, d)
     leftover = text
     for a, b in spans:
         leftover = leftover[:a] + " " * (b - a) + leftover[b:]
     out = [
-        (v, d, label, ctx, durations.get(pos, False))
-        for pos, (v, d, label, ctx) in sorted(toks.items())
+        (v, d, label, ctx, durations.get(pos, False), in_range)
+        for pos, (v, d, label, ctx, in_range) in sorted(toks.items())
     ]
-    return out, leftover
+    return out, leftover, ranges
 
 
 def _unparsed_time_tokens(leftover: str) -> list[str]:
@@ -405,8 +415,8 @@ def _check_times(text, cited):
                 )
             )
     text_wo_wall = RE_WALL.sub(" ", text)
-    tokens, leftover = _parse_unit_times(text_wo_wall)
-    for value, d, label, before, is_after_duration in tokens:
+    tokens, leftover, _ranges = _parse_unit_times(text_wo_wall)
+    for value, d, label, before, is_after_duration, _in_range in tokens:
         if RE_AMBIGUOUS_BEFORE.search(before):
             out.append(
                 Finding(
@@ -468,34 +478,6 @@ def _check_times(text, cited):
     return out
 
 
-_RE_DISTINCT = re.compile(
-    rf"\b{_NUM}\s+(?:distinct|different|unique|separate)\s+(?:tracked\s+)?{_NOUN}\b"
-)
-
-
-def _check_distinct(clean, tids, tcs):
-    """'N distinct vehicles' is a claim about the whole window. The citation only proves the tracks
-    it covers, so anything but an exact match with the cited tracks stays uncertain."""
-    out: list[Finding] = []
-    k = len(tids)
-    for m in _RE_DISTINCT.finditer(clean):
-        n, noun = _num(m.group(1)), m.group(2)
-        cls = _noun_class(noun)
-        have = k if cls is None else len([t for t in tids if tcs[t].dominant == cls])
-        if n == have:
-            out.append(Finding("count", SUPPORTED, f"{n} distinct tracks cited, as stated"))
-        else:
-            out.append(
-                Finding(
-                    "count",
-                    UNCERTAIN,
-                    f"states {n} distinct {noun} but the cited events cover only {have} "
-                    "tracks; a whole-window distinct count cannot be verified from the citation",
-                )
-            )
-    return out
-
-
 def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackClass]):
     """Pure. members: {event id: event}, tcs: {track id: TrackClass} for the whole episode.
     Returns (status, reason)."""
@@ -539,9 +521,18 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
             )
         )
 
-    count_findings, of_form = _check_counts(clean, tids, tcs)
-    findings += count_findings
-    findings += _check_distinct(clean, tids, tcs)
+    # Whole-window claims are compared with the episode's real figures (lazy import: claimagg
+    # builds on this module's regexes). If it read a count, the cited-track count check is skipped.
+    from pipeline import claimagg
+
+    facts = claimagg.episode_facts(members, tcs)
+    named = [n for n in rule_names if n.lower() in lowered]
+    agg, handled, class_used = claimagg.check_aggregates(clean, named, set(tids), facts)
+    findings += agg
+    of_form = class_used
+    if not handled:
+        count_findings, of_form = _check_counts(clean, tids, tcs)
+        findings += count_findings
     if not of_form:
         findings += _check_class(clean, tids, tcs)
     findings += _check_direction(clean, by_track)
@@ -605,17 +596,8 @@ def _llm_judge(llm: LLMClient, statement: ReportStatement, stored_input: dict):
     return verdict, reason, call
 
 
-def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> dict:
-    """Run the deterministic check on every statement and store status + reason. With `llm`, a
-    second, NON-DETERMINISTIC check may only downgrade a `supported` statement, never upgrade."""
-    rep = session.get(Report, report_id)
-    if rep is None:
-        raise ValueError(f"no report {report_id}")
-    if rep.status not in ("draft", "checked"):
-        raise ValueError(
-            f"report {report_id} has status {rep.status}; only draft/checked can be checked"
-        )
-    inc = session.get(Incident, rep.incident_id)
+def _episode_inputs(session, inc):
+    """Members (all events of the episode) and class summaries of all its tracks."""
     members = {
         e.id: e
         for e in session.scalars(
@@ -631,6 +613,124 @@ def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> di
         video,
         {e.track_id for e in members.values() if e.track_id is not None},
     )
+    return members, tcs
+
+
+def cited_track_coverage(session, report_id: int) -> dict:
+    """Distinct tracks cited by any statement of the report / distinct tracks in the episode.
+    Read-only. A low value means the report's citations (and so the operator's evidence trail)
+    cover only part of the episode, whatever the statements say."""
+    rep = session.get(Report, report_id)
+    if rep is None:
+        raise ValueError(f"no report {report_id}")
+    inc = session.get(Incident, rep.incident_id)
+    members, _ = _episode_inputs(session, inc)
+    in_episode = {e.track_id for e in members.values() if e.track_id is not None}
+    cited_ids = {
+        i
+        for st in session.scalars(
+            select(ReportStatement).where(ReportStatement.report_id == rep.id)
+        )
+        for i in st.event_ids
+    }
+    cited = {members[i].track_id for i in cited_ids if i in members} - {None}
+    return {
+        "cited_tracks": len(cited),
+        "episode_tracks": len(in_episode),
+        "cited_track_coverage": round(len(cited) / len(in_episode), 4) if in_episode else None,
+    }
+
+
+def replay_report(session, report_id: int) -> list[dict]:
+    """Re-run the current deterministic check on a report's statements WITHOUT writing anything.
+    Returns one row per statement: stored status/reason next to the new ones."""
+    rep = session.get(Report, report_id)
+    if rep is None:
+        raise ValueError(f"no report {report_id}")
+    inc = session.get(Incident, rep.incident_id)
+    members, tcs = _episode_inputs(session, inc)
+    rows = []
+    for st in session.scalars(
+        select(ReportStatement)
+        .where(ReportStatement.report_id == rep.id)
+        .order_by(ReportStatement.position)
+    ):
+        new, why = check_statement(st.text, st.event_ids, members, tcs)
+        rows.append(
+            {
+                "report_id": rep.id,
+                "position": st.position,
+                "text": st.text,
+                "stored": st.check_status,
+                "new": new,
+                "new_reason": why,
+            }
+        )
+    return rows
+
+
+def export_fixture(session, incident_id: int, report_ids: list[int]) -> dict:
+    """A JSON-able snapshot of one episode's events, class summaries and stored statements, so a
+    test can replay real statements without a database."""
+    inc = session.get(Incident, incident_id)
+    members, tcs = _episode_inputs(session, inc)
+    return {
+        "source": f"episode {incident_id} ({inc.camera_id}) and reports {report_ids}, exported by "
+        "`python -m pipeline.claimcheck export-fixture`; events and statements are real run data",
+        "events": [
+            {
+                "id": e.id,
+                "kind": e.kind,
+                "track_id": e.track_id,
+                "video_time_seconds": e.video_time_seconds,
+                "wall_time": e.wall_time.isoformat(),
+                "rule_name": e.rule_name,
+                "cls": e.cls,
+                "bbox": e.bbox,
+            }
+            for e in sorted(members.values(), key=lambda e: e.id)
+        ],
+        "track_classes": {
+            str(t): {
+                "dominant": c.dominant,
+                "share": c.share,
+                "observations": c.observations,
+                "changes": c.changes,
+                "counts": c.counts,
+                "state": c.state,
+            }
+            for t, c in sorted(tcs.items())
+        },
+        "statements": [
+            {
+                "report_id": rid,
+                "position": st.position,
+                "text": st.text,
+                "event_ids": st.event_ids,
+                "stored_status": st.check_status,
+            }
+            for rid in report_ids
+            for st in session.scalars(
+                select(ReportStatement)
+                .where(ReportStatement.report_id == rid)
+                .order_by(ReportStatement.position)
+            )
+        ],
+    }
+
+
+def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> dict:
+    """Run the deterministic check on every statement and store status + reason. With `llm`, a
+    second, NON-DETERMINISTIC check may only downgrade a `supported` statement, never upgrade."""
+    rep = session.get(Report, report_id)
+    if rep is None:
+        raise ValueError(f"no report {report_id}")
+    if rep.status not in ("draft", "checked"):
+        raise ValueError(
+            f"report {report_id} has status {rep.status}; only draft/checked can be checked"
+        )
+    inc = session.get(Incident, rep.incident_id)
+    members, tcs = _episode_inputs(session, inc)
     stmts = session.scalars(
         select(ReportStatement)
         .where(ReportStatement.report_id == rep.id)
@@ -648,6 +748,8 @@ def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> di
                 reason += f" | [LLM check] {why}"
         st.check_status, st.check_reason = status, reason
     rep.status = "checked"
+    coverage = cited_track_coverage(session, rep.id)
+    rep.raw_output = {**rep.raw_output, "claim_check": coverage}
     if calls:
         rep.raw_output = {**rep.raw_output, "llm_check": {"calls": calls}}
     session.commit()
@@ -655,13 +757,13 @@ def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> di
         s: sum(1 for st in stmts if st.check_status == s)
         for s in (SUPPORTED, UNSUPPORTED, UNCERTAIN)
     }
-    return {"report_id": rep.id, "statements": len(stmts), **counts}
+    return {"report_id": rep.id, "statements": len(stmts), **counts, **coverage}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pipeline.claimcheck")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    run = sub.add_parser("run")
+    run = sub.add_parser("run", help="check a report and store statuses (writes)")
     run.add_argument("--report-id", type=int, required=True)
     run.add_argument(
         "--llm-check",
@@ -669,12 +771,43 @@ def main(argv: list[str] | None = None) -> int:
         help="also ask an LLM (non-deterministic; can only downgrade; costs tokens)",
     )
     run.add_argument("--model", default=config.REPORT_MODEL)
+    rp = sub.add_parser("replay", help="re-check stored statements, print old vs new (read-only)")
+    rp.add_argument("--report-id", type=int, action="append", required=True)
+    ex = sub.add_parser("export-fixture", help="snapshot an episode + statements as JSON")
+    ex.add_argument("--incident-id", type=int, required=True)
+    ex.add_argument("--report-id", type=int, action="append", default=[])
+    ex.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
     from pipeline.db import make_engine, make_session_factory
     from pipeline.llm import AnthropicLLM, LLMConfigError
 
     with make_session_factory(make_engine())() as s:
+        if args.cmd == "export-fixture":
+            data = export_fixture(s, args.incident_id, args.report_id)
+            with open(args.out, "w") as fh:
+                json.dump(data, fh, indent=1)
+            print(
+                f"wrote {args.out}: {len(data['events'])} events, "
+                f"{len(data['statements'])} statements"
+            )
+            return 0
+        if args.cmd == "replay":
+            for rid in args.report_id:
+                rows = replay_report(s, rid)
+                changed = [r for r in rows if r["stored"] != r["new"]]
+                cov = cited_track_coverage(s, rid)
+                print(
+                    f"report {rid}: {len(rows)} statements, {len(changed)} change status; "
+                    f"cited_track_coverage={cov['cited_track_coverage']} "
+                    f"({cov['cited_tracks']}/{cov['episode_tracks']} tracks)"
+                )
+                for r in rows:
+                    mark = "  <-- CHANGED" if r["stored"] != r["new"] else ""
+                    print(f"  s{r['position']}: {r['stored']} -> {r['new']}{mark}")
+                    print(f"      {r['text']}")
+                    print(f"      {r['new_reason']}")
+            return 0
         llm = None
         if args.llm_check:
             try:

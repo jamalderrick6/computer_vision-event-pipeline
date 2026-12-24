@@ -54,7 +54,10 @@ def ids_of(track, kinds=None):
     ]
 
 
-ONE_EVENT = ids_of(259)[:1]  # some event, for statements whose figures come from the episode
+ONE_EVENT = ids_of(259)[
+    :1
+]  # a stable car's event, for statements whose figures come from the episode
+UNRELIABLE_EVENT = ids_of(sorted(FACTS.nonstable)[0])[:1]  # a track without a reliable class
 
 
 def test_ground_truth():
@@ -163,15 +166,23 @@ def test_n_of_the_m_without_anything_to_read_stays_uncertain():
 
 
 def test_no_reliable_class_counts_are_compared_with_the_unreliable_aggregate():
-    assert chk("10 tracked vehicles had no reliable class.", ONE_EVENT)[0] == SUPPORTED
-    assert chk("10 of the 31 tracked vehicles had no reliable class.", ONE_EVENT)[0] == SUPPORTED
+    assert chk("10 tracked vehicles had no reliable class.", UNRELIABLE_EVENT)[0] == SUPPORTED
+    assert (
+        chk("10 of the 31 tracked vehicles had no reliable class.", UNRELIABLE_EVENT)[0]
+        == SUPPORTED
+    )
     for bad in (
         "11 tracked vehicles had no reliable class.",
         "11 of the 31 tracked vehicles had no reliable class.",
         "9 tracked vehicles had no reliable class.",
     ):
-        s, why = chk(bad, ONE_EVENT)
+        s, why = chk(bad, UNRELIABLE_EVENT)
         assert s == UNSUPPORTED and "10 tracks without a reliable class" in why, (bad, why)
+
+
+def test_a_no_reliable_class_count_citing_only_stable_tracks_is_not_evidenced():
+    s, why = chk("10 tracked vehicles had no reliable class.", ONE_EVENT)
+    assert s == UNCERTAIN and "is in the group the statement counts" in why
 
 
 def test_a_track_named_as_lacking_a_reliable_class_must_lack_one():
@@ -308,8 +319,8 @@ def test_a_named_track_inside_a_cited_key_counts_as_cited():
         [ZONE],
     )
     assert s == SUPPORTED and "track 259 is among the cited tracks" in why
-    s, why = chk("Tracked vehicle 259 was among the tracked vehicles.", [], [ZONE])
-    assert "track 259 is among the cited tracks" in why
+    s, why = chk("Tracked vehicle 259 entered zone day_zone_right_lane.", [], [ZONE])
+    assert s == SUPPORTED and "track 259 is among the cited tracks" in why
     outside = next(
         t
         for t in FACTS.tracks

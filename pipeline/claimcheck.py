@@ -454,7 +454,7 @@ def _parse_unit_times(text: str):
     durations: dict[int, bool] = {}
     for m in RE_SECONDS.finditer(text):
         v, d = float(m.group(1)), len(m.group(2) or "")
-        before = text[max(0, m.start() - 22) : m.start()]
+        before = text[max(0, m.start() - 40) : m.start()]
         point(m.start(1), v, d, f"{v:g} s", before)
         durations.setdefault(m.start(1), bool(RE_DURATION_AFTER.match(text, m.end())))
         spans.append((m.start(), m.end()))
@@ -499,7 +499,33 @@ def _times_without_events(text):
     ]
 
 
-def _check_times(text, cited):
+RE_ROLE = {
+    "last_seen": re.compile(
+        r"\b(?:last (?:seen|observed|appeared)|disappeared|left the (?:frame|scene))\b"
+    ),
+    "first_seen": re.compile(r"\b(?:first (?:seen|observed|appeared)|appeared|started)\b"),
+    "rule": re.compile(r"\b(?:entered|enter|entry|entries|crossed|crossing|cross)\b"),
+}
+RE_ORDINAL = re.compile(r"\b(first|last)\b(?! (?:seen|observed|appeared))[^.;]{0,25}$")
+RULE_KINDS = ("zone_entry", "line_crossing")
+
+
+def _times_list(times) -> str:
+    return ", ".join(f"{t:g}" for t in sorted(set(times)))
+
+
+def _time_role(before: str):
+    """What kind of event a stated time belongs to, from the words just before it: the nearest of
+    'last seen', 'first seen/appeared', 'entered/crossed/entry'."""
+    best, pos = None, -1
+    for role, rx in RE_ROLE.items():
+        for m in rx.finditer(before):
+            if m.end() > pos:
+                best, pos = role, m.end()
+    return best
+
+
+def _check_times(text, cited, episode_rule_events=()):
     out: list[Finding] = []
     vtimes = [e.video_time_seconds for e in cited]
     wtimes = [_utc_seconds_of_day(e.wall_time) for e in cited]
@@ -522,8 +548,11 @@ def _check_times(text, cited):
                 )
             )
     text_wo_wall = RE_WALL.sub(" ", text)
-    tokens, leftover, _ranges = _parse_unit_times(text_wo_wall)
-    for value, d, label, before, is_after_duration, _in_range in tokens:
+    tokens, leftover, ranges = _parse_unit_times(text_wo_wall)
+    for lo, hi, _d in ranges:
+        if lo == hi:
+            out.append(Finding("time", UNCERTAIN, f"a time range with identical ends ({lo:g} s)"))
+    for value, d, label, before, is_after_duration, in_range in tokens:
         if RE_AMBIGUOUS_BEFORE.search(before):
             out.append(
                 Finding(
@@ -561,7 +590,48 @@ def _check_times(text, cited):
                 )
         else:
             tol = 0.5 * 10 ** (-d) + ROUNDING_SLACK_S
-            if any(abs(value - t) <= tol for t in vtimes):
+            role = None if in_range else _time_role(before)
+            if role is None and not in_range and episode_rule_events and RE_ORDINAL.search(before):
+                role = "rule"  # "... the first at 21.36 s and the last at 27.12 s" of a rule count
+            kinds = {
+                "last_seen": ("last_seen",),
+                "first_seen": ("first_seen",),
+                "rule": RULE_KINDS,
+            }.get(role, ())
+            role_times = [e.video_time_seconds for e in cited if e.kind in kinds]
+            if role and not role_times:
+                out.append(
+                    Finding(
+                        "time",
+                        UNCERTAIN,
+                        f"{label} is stated for a {role.replace('_', ' ')} event but no cited "
+                        "event of that kind exists to check it against",
+                    )
+                )
+            elif role and not any(abs(value - t) <= tol for t in role_times):
+                out.append(
+                    Finding(
+                        "time",
+                        UNSUPPORTED,
+                        f"{label} is stated for a {role.replace('_', ' ')} event but the cited "
+                        f"such events are at {_times_list(role_times)} s",
+                    )
+                )
+            elif any(abs(value - t) <= tol for t in vtimes):
+                ordinal = RE_ORDINAL.search(before) if role == "rule" else None
+                ep = [e.video_time_seconds for e in episode_rule_events]
+                if ordinal and ep:
+                    want = min(ep) if ordinal.group(1) == "first" else max(ep)
+                    if abs(value - want) > tol:
+                        out.append(
+                            Finding(
+                                "time",
+                                UNSUPPORTED,
+                                f"says the {ordinal.group(1)} entry/crossing was at {label} but "
+                                f"the episode's {ordinal.group(1)} one is at {want:g} s",
+                            )
+                        )
+                        continue
                 out.append(Finding("time", SUPPORTED, f"{label} matches a cited event"))
             else:
                 out.append(
@@ -585,8 +655,9 @@ def _check_times(text, cited):
     return out
 
 
+RE_RULE_REF = re.compile(r"\b(?:zone|line)\s+([a-z][a-z0-9]*_[a-z0-9_]*)\b")
 RE_NAMED_TRACK = re.compile(
-    r"\b(?:vehicles?|tracks?|ids?)\s*#?\s*(\d+)\b(?!\.\d)"
+    r"\b(?:vehicles?|tracks?|ids?|tracked as)\s*#?\s*(\d+)\b(?!\.\d)"
     r"((?:\s*(?:,|and|&)\s*#?\d+\b(?!\.\d))*)"
 )
 
@@ -598,6 +669,55 @@ def _named_track_ids(clean: str) -> list[int]:
         out.append(int(m.group(1)))
         out += [int(x) for x in re.findall(r"\d+", m.group(2))]
     return list(dict.fromkeys(out))
+
+
+def _stated_numbers(clean: str, named_ids) -> set:
+    nums = {
+        int(x)
+        for x in re.findall(
+            r"(?<![\w.])(\d+)(?!\.\d)(?!\s*(?:s|sec|secs|seconds?)\b)(?![\w])", clean
+        )
+    }
+    nums |= {NUMBER_WORDS[w] for w in re.findall(r"\b\w+\b", clean) if w in NUMBER_WORDS}
+    return nums - set(named_ids)
+
+
+def _key_relevance(keys, catalog, clean, mentioned_rules, named_ids):
+    """A cited aggregate key must be the one the statement is about: its figure is the one the
+    statement states, and its kind (class, direction, rule, ...) is what the statement talks
+    about. Otherwise the citation is evidence for something else (`uncertain`)."""
+    from pipeline import claimagg
+
+    out: list[Finding] = []
+    stated = _stated_numbers(clean, named_ids)
+    said = {CLASS_WORDS[w] for w in re.findall(r"\b\w+\b", clean) if w in CLASS_WORDS}
+    labels = {lab for c in split_clauses(clean) for lab in [_claimed_direction(c)[0]] if lab}
+    rules = {r.lower() for r in mentioned_rules}
+    for k in keys:
+        e, kind = catalog[k], k.split(":")[1]
+        why = None
+        if kind == "rule":
+            if k.split(":", 3)[3].lower() not in rules:
+                why = f"names no rule {k.split(':', 3)[3]}"
+        elif e["value"] not in stated:
+            why = f"its figure {e['value']} is not a number the statement states"
+        elif kind == "stable_class" and k.split(":")[2] not in said:
+            why = f"the statement names no {k.split(':')[2]}"
+        elif kind == "direction" and k.split(":")[2] not in labels:
+            why = f"the statement claims no {k.split(':')[2]} direction"
+        elif k == "agg:no_reliable_class" and not claimagg.RE_UNRELIABLE.search(clean):
+            why = "the statement does not talk about tracks without a reliable class"
+        elif k == "agg:stable_class_tracks" and not (
+            claimagg.RE_STABLE_CUE.search(clean) or claimagg.RE_HAS_STABLE.search(clean)
+        ):
+            why = "the statement does not talk about tracks with a stable class"
+        elif k in ("agg:class_uncertain", "agg:insufficient_observations"):
+            why = "the checker cannot read statements about this group"
+        if why:
+            out.append(
+                Finding("key", UNCERTAIN, f"cites {k} but {why}: the key is not evidence for it")
+            )
+    return out
 
 
 def check_statement(
@@ -696,7 +816,38 @@ def check_statement(
                     )
                 )
 
+    mentioned_rules_set = set(mentioned_rules)
+    known = {n.lower() for n in rule_names}
+    for ref in dict.fromkeys(RE_RULE_REF.findall(lowered)):
+        if ref not in known:
+            findings.append(
+                Finding(
+                    "rule", UNSUPPORTED, f"names rule {ref}, which has no events in this episode"
+                )
+            )
     for name in mentioned_rules:
+        kinds = {e.kind for e in members.values() if e.rule_name == name}
+        mm = re.search(
+            rf"\b(enter(?:ed)?|cross(?:ed|ing)?)?\s*(?:the\s+)?(zone|line)\s+{re.escape(name.lower())}",
+            lowered,
+        )
+        if mm:
+            verb, noun = mm.group(1) or "", mm.group(2)
+            wrong = (
+                (noun == "zone" and "zone_entry" not in kinds)
+                or (noun == "line" and "line_crossing" not in kinds)
+                or (verb.startswith("enter") and "zone_entry" not in kinds)
+                or (verb.startswith("cross") and "line_crossing" not in kinds)
+            )
+            if wrong:
+                findings.append(
+                    Finding(
+                        "rule",
+                        UNSUPPORTED,
+                        f"says '{(verb + ' ' + noun).strip()} {name}' but this rule's events in "
+                        f"the episode are {', '.join(sorted(kinds))}",
+                    )
+                )
         if any(e.rule_name == name for e in scope_cited):
             which = "a cited event of the named track" if named_ids else "a cited event"
             findings.append(Finding("rule", SUPPORTED, f"rule {name} appears on {which}"))
@@ -725,6 +876,7 @@ def check_statement(
     if not handled:
         count_findings, of_form = _check_counts(clean, scope_tids, tcs)
         findings += count_findings
+    findings += _key_relevance(keys, catalog, clean, mentioned_rules, named_ids)
     class_keys = {k.split(":", 2)[2] for k in keys if k.startswith("agg:stable_class:")}
     if class_keys:  # the class words must be those of the class aggregates the statement cites
         said = {CLASS_WORDS[w] for w in re.findall(r"\b\w+\b", clean) if w in CLASS_WORDS}
@@ -745,7 +897,12 @@ def check_statement(
         findings += _check_class(clean, scope_tids, tcs)
     findings += _check_direction(clean, scope_by_track)
     if time_cited:  # nothing to compare times with when every named track is missing
-        findings += _check_times(clean.replace(" RULE ", " "), time_cited)
+        ep_rule = [
+            e
+            for e in members.values()
+            if e.rule_name in mentioned_rules_set and e.kind in RULE_KINDS
+        ]
+        findings += _check_times(clean.replace(" RULE ", " "), time_cited, ep_rule)
     elif keys:
         findings += _times_without_events(clean.replace(" RULE ", " "))
 
@@ -1000,6 +1157,10 @@ def main(argv: list[str] | None = None) -> int:
         help="check every draft/checked report of this episode (failed ones are skipped)",
     )
     run.add_argument(
+        "--prompt-version",
+        help="with --incident-id: only reports drafted with this prompt version",
+    )
+    run.add_argument(
         "--llm-check",
         action="store_true",
         help="also ask an LLM (non-deterministic; can only downgrade; costs tokens)",
@@ -1052,14 +1213,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.report_id is not None:
             report_ids = [args.report_id]
         else:
-            report_ids = list(
-                s.scalars(
-                    select(Report.id)
-                    .where(Report.incident_id == args.incident_id)
-                    .where(Report.status.in_(("draft", "checked")))
-                    .order_by(Report.id)
-                )
+            q = (
+                select(Report.id)
+                .where(Report.incident_id == args.incident_id)
+                .where(Report.status.in_(("draft", "checked")))
+                .order_by(Report.id)
             )
+            if args.prompt_version:
+                q = q.where(Report.prompt_version == args.prompt_version)
+            report_ids = list(s.scalars(q))
             print(f"episode {args.incident_id}: checking reports {report_ids}")
         for rid in report_ids:
             print(check_report(s, rid, llm=llm))

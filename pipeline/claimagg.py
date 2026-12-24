@@ -34,6 +34,7 @@ from pipeline.claimcheck import (
     UNSUPPORTED,
     Finding,
     _claimed_direction,
+    _fmt_ids,
     _named_track_ids,
     _num,
     _parse_unit_times,
@@ -237,6 +238,26 @@ def figure(f: EpisodeFacts, flt: Filt, restrict: set | None = None) -> tuple[int
     return len(cand), len(cand)
 
 
+def members_of(f: EpisodeFacts, flt: Filt) -> set:
+    """Tracks that satisfy (or, for a class filter, could satisfy) the filter."""
+    cand = set(f.tracks)
+    evs = f.events
+    if flt.rule:
+        evs = [e for e in evs if e.rule_name == flt.rule and e.kind == flt.rule_kind]
+        cand = {e.track_id for e in evs}
+    if flt.direction:
+        cand = {t for t in cand if f.direction.get(t) == flt.direction}
+    if flt.stable_only:
+        cand &= f.stable
+    if flt.unreliable:
+        cand &= f.nonstable
+    if flt.cls:
+        cand = {t for t in cand if (t in f.stable and f.dominant[t] == flt.cls)} | (
+            set() if flt.stable_only else cand & f.nonstable
+        )
+    return cand
+
+
 def describe(flt: Filt) -> str:
     base = "tracks"
     if flt.cls:
@@ -323,6 +344,12 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
 
     def emit(status, reason):
         out.append(Finding("count", status, reason))
+
+    groups: list[Filt] = []  # conditioned groups the statement counts (class, direction, rule)
+
+    def note_group(flt):
+        if flt.cls or flt.stable_only or flt.direction or flt.rule or flt.unreliable:
+            groups.append(flt)
 
     def read_filters(clause_text, remainder):
         """Conditions on a count, from the rest of its clause. Returns (Filt, problem, has_cond)."""
@@ -414,6 +441,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                     "not compared with the episode total, so it is not shown",
                 )
             return
+        note_group(flt)
         if not has_cond and not window_cue and not RE_PRESENCE.search(remainder):
             emit(
                 UNCERTAIN,
@@ -472,6 +500,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
             cls = CLASS_WORDS.get(noun)
             if cls is None and RE_UNRELIABLE.search(text):
                 nfl = Filt(unreliable=True)
+                note_group(nfl)
                 emit(*judge(n, *figure(f, nfl), nfl))
                 continue
             if cls is None:
@@ -482,6 +511,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                     cls = next(iter(in_clause))
                 elif not in_clause and RE_STABLE_CUE.search(text) and not stable_u:
                     nfl = Filt(stable_only=True)
+                    note_group(nfl)
                     emit(*judge(n, *figure(f, nfl), nfl))
                     continue
                 elif not in_clause and len(classes_in_text) == 1:
@@ -491,6 +521,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                 continue
             class_used = True
             cfl = Filt(cls=cls, stable_only=stable_u or stable_sentence)
+            note_group(cfl)
             emit(*judge(n, *figure(f, cfl), cfl))
         # --- "of the M tracked vehicles [with a stable class]" universe ------------------------
         for m in list(RE_UNIVERSE.finditer(text)):
@@ -554,4 +585,18 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
             if m and _num(m.group(1)) not in named_ids:  # "vehicles 259 and 316 entered ..."
                 n = _num(m.group(1))
                 evaluate(n, ci, clause, text[m.end() :], universe_stable)
+    # Evidence: a count of a conditioned group (a class, a direction, a rule) should cite at least
+    # one track of that group; citing only tracks outside every counted group is not evidence for it
+    if groups and cited_tids:
+        union = set().union(*(members_of(f, g) for g in groups))
+        if union and not (union & cited_tids):
+            what = "; ".join(dict.fromkeys(describe(g) for g in groups))
+            out.append(
+                Finding(
+                    "count",
+                    UNCERTAIN,
+                    f"none of the cited tracks ({_fmt_ids(sorted(cited_tids))}) is in the group "
+                    f"the statement counts ({what}), so the citation is not evidence for it",
+                )
+            )
     return out, bool(out), class_used

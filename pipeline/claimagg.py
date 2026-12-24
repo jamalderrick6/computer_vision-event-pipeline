@@ -20,7 +20,7 @@ Everything is regex-based, so wording it does not recognise is left to the cited
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from pipeline.claimcheck import (
@@ -37,7 +37,7 @@ from pipeline.claimcheck import (
     _num,
     _parse_unit_times,
 )
-from pipeline.tracks import STABLE, track_direction
+from pipeline.tracks import CLASS_UNCERTAIN, STABLE, track_direction
 
 _CLASS_ALT = "|".join(sorted(CLASS_WORDS, key=len, reverse=True))
 RE_UNIVERSE = re.compile(
@@ -96,6 +96,34 @@ def episode_facts(members: dict, tcs: dict) -> EpisodeFacts:
         direction={t: track_direction(v)[0] for t, v in by.items()},
         events=[e for v in by.values() for e in v],
     )
+
+
+def episode_aggregates(f: EpisodeFacts, tcs: dict) -> dict:
+    """The whole-episode figures the writer is told to quote (writer-v2). Computed from the same
+    EpisodeFacts the claim check compares statements with, so the two cannot disagree."""
+    uncertain = sum(1 for t in f.nonstable if t in tcs and tcs[t].state == CLASS_UNCERTAIN)
+    rules: dict[tuple[str, str], list] = defaultdict(list)
+    for e in f.events:
+        if e.rule_name:
+            rules[(e.rule_name, e.kind)].append(e)
+    return {
+        "distinct_tracks": len(f.tracks),
+        "tracks_with_stable_class": len(f.stable),
+        "stable_class_counts": dict(sorted(Counter(f.dominant[t] for t in f.stable).items())),
+        "tracks_without_reliable_class": len(f.nonstable),
+        "tracks_class_uncertain": uncertain,
+        "tracks_insufficient_observations": len(f.nonstable) - uncertain,
+        "direction_counts": dict(sorted(Counter(f.direction.values()).items())),
+        "rule_events": [
+            {
+                "rule_name": rule,
+                "kind": kind,
+                "distinct_tracks": len({e.track_id for e in evs}),
+                "events": len(evs),
+            }
+            for (rule, kind), evs in sorted(rules.items())
+        ],
+    }
 
 
 @dataclass(frozen=True)

@@ -20,15 +20,13 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
-from pipeline import config
+from pipeline import claimagg, config
 from pipeline.llm import AnthropicLLM, LLMClient, LLMConfigError
 from pipeline.models import Event, Incident, IncidentEvent, Report, ReportStatement
 from pipeline.pricing import PRICE_CHECKED, PRICE_SOURCE, cost_usd
 from pipeline.tracks import INSUFFICIENT, track_class_summaries, track_direction
 
 log = logging.getLogger("pipeline.writer")
-
-PROMPT_VERSION = "writer-v1"
 
 SYSTEM_PROMPT = """\
 You write short factual summaries of one time window ("episode") of video-analytics events from a \
@@ -72,6 +70,68 @@ INPUT
 class_counts, span_s, direction and the event_ids belonging to it."""
 
 
+def _derive_v2(v1: str) -> str:
+    """writer-v2 = writer-v1 with the counting rule replaced: the model quotes precomputed
+    "aggregates" and never counts. Each replacement must hit exactly once (checked at import)."""
+    edits = [
+        (
+            '2. Counts: count distinct track_id values and call them "tracked vehicles" '
+            "(a track is the tracker's identity, not a verified vehicle).",
+            "2. Counts: NEVER count anything yourself. Every number of tracked vehicles (distinct "
+            "tracks), of tracks with a stable class, of cars, trucks, buses or motorcycles, of "
+            "tracks moving in a direction, of line crossings or zone entries, and of tracks "
+            'without a reliable class must be copied exactly from the "aggregates" block. Call '
+            'tracks "tracked vehicles" (a track is the tracker\'s identity, not a verified '
+            'vehicle). If you need a number that "aggregates" does not give, do not state a '
+            "number. Aggregate figures describe the WHOLE episode. When you mean only some "
+            'vehicles (the ones you cite, or one named track) say so: write "of the cited '
+            'vehicles", "including", "among them", or name the track ("tracked vehicle 259"), '
+            "and do not attach an aggregate figure to it. A statement that quotes an aggregate "
+            "figure cites at least one event of the group it counts (for a rule count, events of "
+            "that rule).",
+        ),
+        (
+            'A class-mix statement may cover stable tracks only, e.g. "4 of the 6 tracked vehicles '
+            'were consistently classified as cars".',
+            "A class-mix statement may cover stable tracks only and takes its numbers from "
+            '"aggregates" (stable_class_counts and distinct_tracks), e.g. "N of the M tracked '
+            'vehicles were consistently classified as cars". Tracks without a reliable class are '
+            "in no class count: never add them to one.",
+        ),
+        (
+            'If direction is "unknown", say nothing about direction.',
+            'If direction is "unknown", say nothing about direction. Counts of tracks per '
+            'direction come from "aggregates.direction_counts"; "unknown" is not a direction.',
+        ),
+        (
+            'Describe them as "crossed line <rule_name>" or "entered zone <rule_name>".',
+            'Describe them as "crossed line <rule_name>" or "entered zone <rule_name>". How many '
+            'tracks crossed or entered comes from "aggregates.rule_events" (distinct_tracks).',
+        ),
+        (
+            '{"episode": {...}, "tracks": [...], "events": [...]}. Each track has',
+            '{"episode": {...}, "aggregates": {...}, "tracks": [...], "events": [...]}. '
+            '"aggregates" holds whole-episode figures computed in code: distinct_tracks, '
+            "tracks_with_stable_class, stable_class_counts, tracks_without_reliable_class "
+            "(tracks_class_uncertain + tracks_insufficient_observations), direction_counts and "
+            "rule_events. Each track has",
+        ),
+    ]
+    out = v1
+    for old, new in edits:
+        assert out.count(old) == 1, f"writer-v2 edit does not apply: {old[:50]!r}"
+        out = out.replace(old, new)
+    return out
+
+
+SYSTEM_PROMPT_V2 = _derive_v2(SYSTEM_PROMPT)
+# version -> (system prompt, whether the writer input carries the "aggregates" block)
+PROMPTS: dict[str, tuple[str, bool]] = {
+    "writer-v1": (SYSTEM_PROMPT, False),
+    "writer-v2": (SYSTEM_PROMPT_V2, True),
+}
+
+
 class DraftRejected(ValueError):
     """The writer's output broke the output contract."""
 
@@ -82,7 +142,19 @@ def _utc(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def build_writer_input(session, incident_id: int) -> dict:
+def resolve_prompt(version: str | None) -> tuple[str, str, bool]:
+    """(version, system prompt, input carries the aggregates block)."""
+    version = version or config.REPORT_PROMPT_VERSION
+    if version not in PROMPTS:
+        raise ValueError(f"unknown prompt version {version!r}; choose one of {sorted(PROMPTS)}")
+    system, with_aggregates = PROMPTS[version]
+    return version, system, with_aggregates
+
+
+def build_writer_input(session, incident_id: int, prompt_version: str | None = None) -> dict:
+    """The exact JSON the writer sees. writer-v1: episode, tracks, events. writer-v2 adds an
+    "aggregates" block computed here, in code, from the same events and track summaries."""
+    _, _, with_aggregates = resolve_prompt(prompt_version)
     inc = session.get(Incident, incident_id)
     if inc is None:
         raise ValueError(f"no episode with id {incident_id}")
@@ -141,6 +213,15 @@ def build_writer_input(session, incident_id: int) -> dict:
         if e.rule_name:
             row["rule_name"] = e.rule_name
         events.append(row)
+    aggregates = (
+        {
+            "aggregates": claimagg.episode_aggregates(
+                claimagg.episode_facts({e.id: e for e in members}, tcs), tcs
+            )
+        }
+        if with_aggregates
+        else {}
+    )
     return {
         "episode": {
             "episode_id": inc.id,
@@ -151,6 +232,7 @@ def build_writer_input(session, incident_id: int) -> dict:
             else None,
             "triggered_by": inc.trigger_name.split(","),
         },
+        **aggregates,
         "tracks": tracks,
         "events": events,
     }
@@ -185,14 +267,23 @@ def parse_statements(text: str, valid_ids: set[int]) -> list[dict]:
     return out
 
 
-def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int = 2) -> Report:
+def draft_report(
+    session,
+    llm: LLMClient,
+    incident_id: int,
+    *,
+    max_retries: int = 2,
+    prompt_version: str | None = None,
+) -> Report:
     """Ask the writer for a cited draft. Up to 1 + max_retries attempts, each logged in
     reports.raw_output["attempts"] (with the raw text and token usage). A contract violation is
     retried with the reason appended; an exception from the LLM call aborts at once. If no attempt
     yields a valid draft the report is stored with status 'failed' and no statements."""
-    inp = build_writer_input(session, incident_id)
+    version, system, _ = resolve_prompt(prompt_version)
+    inp = build_writer_input(session, incident_id, version)
     valid = {e["id"] for e in inp["events"]}
-    base = "Episode data (JSON):\n" + json.dumps(inp, separators=(",", ":"))
+    data_json = json.dumps(inp, separators=(",", ":"))
+    base = "Episode data (JSON):\n" + data_json
     attempts: list[dict] = []
     statements: list[dict] | None = None
     note: str | None = None
@@ -207,7 +298,7 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
             )
         )
         try:
-            resp = llm.complete(SYSTEM_PROMPT, user)
+            resp = llm.complete(system, user)
         except Exception as exc:  # network/auth/API errors: record and stop, do not hammer
             attempts.append({"attempt": n, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
             log.error(
@@ -261,7 +352,7 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
         incident_id=incident_id,
         status="draft" if statements else "failed",
         model=model,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=version,
         raw_output={
             "input": inp,
             "attempts": attempts,
@@ -275,8 +366,14 @@ def draft_report(session, llm: LLMClient, incident_id: int, *, max_retries: int 
                 "price_source": PRICE_SOURCE,
                 "price_checked": PRICE_CHECKED,
             },
-            # Same hash = byte-identical system prompt + first user message, across models/runs.
-            "input_sha256": hashlib.sha256((SYSTEM_PROMPT + "\n---\n" + base).encode()).hexdigest(),
+            # input_sha256: byte-identical system prompt + first user message (what the model
+            # saw). It covers the prompt version and the aggregates block, so a writer-v1 and a
+            # writer-v2 draft never share it, while two models on the same version do.
+            # data_sha256: the episode data alone (events, tracks and, in v2, aggregates);
+            # system_prompt_sha256: the instructions alone. Together they say which part differs.
+            "input_sha256": hashlib.sha256((system + "\n---\n" + base).encode()).hexdigest(),
+            "data_sha256": hashlib.sha256(data_json.encode()).hexdigest(),
+            "system_prompt_sha256": hashlib.sha256(system.encode()).hexdigest(),
         },
     )
     session.add(report)
@@ -299,6 +396,8 @@ def format_report(rep: Report, statements) -> str:
     lines = [
         f"report {rep.id}  episode {rep.incident_id}  status {rep.status}",
         f"model {rep.model}  prompt {rep.prompt_version}  input_sha256 {raw.get('input_sha256')}",
+        f"data_sha256 {raw.get('data_sha256')}  "
+        f"system_prompt_sha256 {raw.get('system_prompt_sha256')}",
     ]
     for a in raw.get("attempts", []):
         if "model" in a:
@@ -332,6 +431,13 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("input", "draft"):
         p = sub.add_parser(name)
         p.add_argument("--incident-id", type=int, required=True, help="episode id")
+        p.add_argument(
+            "--prompt-version",
+            default=config.REPORT_PROMPT_VERSION,
+            choices=sorted(PROMPTS),
+            help="writer-v1: original input; writer-v2: adds the aggregates block "
+            "(env REPORT_PROMPT_VERSION sets the default)",
+        )
     sub.choices["draft"].add_argument("--model", default=config.REPORT_MODEL)
     sub.add_parser("show").add_argument("--report-id", type=int, required=True)
     args = ap.parse_args(argv)
@@ -341,7 +447,9 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     with make_session_factory(make_engine())() as s:
         if args.cmd == "input":
-            print(json.dumps(build_writer_input(s, args.incident_id), indent=1))
+            print(
+                json.dumps(build_writer_input(s, args.incident_id, args.prompt_version), indent=1)
+            )
             return 0
         if args.cmd == "draft":
             try:
@@ -349,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
             except LLMConfigError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
-            rep = draft_report(s, llm, args.incident_id)
+            rep = draft_report(s, llm, args.incident_id, prompt_version=args.prompt_version)
             args.report_id = rep.id
         rep = s.get(Report, args.report_id)
         if rep is None:

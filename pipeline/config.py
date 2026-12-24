@@ -23,4 +23,6 @@ REPORT_MODEL = os.environ.get(
     "REPORT_MODEL", "claude-sonnet-5-5"
 )  # Opus: REPORT_MODEL=claude-opus-5-5
 REPORT_EFFORT = os.environ.get("REPORT_EFFORT", "medium")
+# writer-v1 = the original prompt/input; writer-v2 adds the precomputed "aggregates" block
+REPORT_PROMPT_VERSION = os.environ.get("REPORT_PROMPT_VERSION", "writer-v2")
 REPORT_MAX_TOKENS = 16000

@@ -9,6 +9,7 @@ from pipeline.models import Camera, Event, Incident, IncidentEvent, Report, Repo
 from pipeline.tracks import track_direction
 from pipeline.writer import (
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_V2,
     DraftRejected,
     build_writer_input,
     draft_report,
@@ -172,14 +173,16 @@ def test_draft_success_persists_statements_and_attempt_log(session, episode):
     inc, _ = episode
     llm = FakeLLM([_good_for(session, inc)])
     rep = draft_report(session, llm, inc.id)
-    assert rep.status == "draft" and rep.prompt_version == "writer-v1" and rep.model == "fake-llm"
+    assert (
+        rep.status == "draft" and rep.prompt_version == "writer-v2" and rep.model == "fake-llm"
+    )  # default
     (st,) = session.scalars(select(ReportStatement).where(ReportStatement.report_id == rep.id))
     assert st.position == 1 and st.check_status is None and len(st.event_ids) == 2
     (att,) = rep.raw_output["attempts"]
     assert att["ok"] and att["raw_text"] and rep.raw_output["usage"]["attempts"] == 1
     assert rep.raw_output["input"]["tracks"]  # exact writer input stored for the audit trail
     system, user = llm.calls[0]
-    assert system == SYSTEM_PROMPT and "class_uncertain" in user and "bbox" not in user
+    assert system == SYSTEM_PROMPT_V2 and "class_uncertain" in user and "bbox" not in user
 
 
 def test_retry_appends_reason_then_succeeds(session, episode):

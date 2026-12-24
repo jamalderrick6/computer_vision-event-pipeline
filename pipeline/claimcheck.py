@@ -478,6 +478,21 @@ def _check_times(text, cited):
     return out
 
 
+RE_NAMED_TRACK = re.compile(
+    r"\b(?:vehicles?|tracks?|ids?)\s*#?\s*(\d+)\b(?!\.\d)"
+    r"((?:\s*(?:,|and|&)\s*#?\d+\b(?!\.\d))*)"
+)
+
+
+def _named_track_ids(clean: str) -> list[int]:
+    """Track ids the statement names ("Tracked vehicle 259", "vehicles 259 and 316", "track #7")."""
+    out: list[int] = []
+    for m in RE_NAMED_TRACK.finditer(clean):
+        out.append(int(m.group(1)))
+        out += [int(x) for x in re.findall(r"\d+", m.group(2))]
+    return list(dict.fromkeys(out))
+
+
 def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackClass]):
     """Pure. members: {event id: event}, tcs: {track id: TrackClass} for the whole episode.
     Returns (status, reason)."""
@@ -496,20 +511,53 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
     )
     lowered = text.lower()
     clean = lowered
-    findings: list[Finding] = []
+    mentioned_rules = []
     for name in rule_names:
         if re.search(re.escape(name.lower()), lowered):
-            if any(e.rule_name == name for e in cited):
-                findings.append(Finding("rule", SUPPORTED, f"rule {name} appears on a cited event"))
-            else:
+            mentioned_rules.append(name)
+        clean = clean.replace(name.lower(), " RULE ")  # rule names contain 'trucks', 'lane', ...
+
+    findings: list[Finding] = []
+    # A statement that names track ids is about THOSE tracks: each id must be among the cited
+    # tracks, and direction, class, time and rule claims are then checked against the named
+    # tracks' own cited events, not pooled with events of other cited tracks.
+    named_ids = _named_track_ids(clean)
+    scope_cited, scope_by_track, scope_tids = cited, by_track, tids
+    if named_ids:
+        in_episode = {e.track_id for e in members.values() if e.track_id is not None}
+        for t in named_ids:
+            if t not in in_episode:
                 findings.append(
                     Finding(
-                        "rule",
+                        "track",
                         UNSUPPORTED,
-                        f"mentions rule {name} but no cited event belongs to it",
+                        f"names track {t}, which has no events in this episode",
                     )
                 )
-        clean = clean.replace(name.lower(), " RULE ")  # rule names contain 'trucks', 'lane', ...
+            elif t not in by_track:
+                findings.append(
+                    Finding(
+                        "track",
+                        UNSUPPORTED,
+                        f"names track {t} but none of the cited events belong to it "
+                        f"(cited tracks: {_fmt_ids(tids) or 'none'})",
+                    )
+                )
+            else:
+                findings.append(Finding("track", SUPPORTED, f"track {t} is among the cited tracks"))
+        scope_by_track = {t: v for t, v in by_track.items() if t in named_ids}
+        scope_tids = sorted(scope_by_track)
+        scope_cited = [e for e in cited if e.track_id in scope_by_track]
+
+    for name in mentioned_rules:
+        if any(e.rule_name == name for e in scope_cited):
+            which = "a cited event of the named track" if named_ids else "a cited event"
+            findings.append(Finding("rule", SUPPORTED, f"rule {name} appears on {which}"))
+        else:
+            which = "cited event of the named track" if named_ids else "cited event"
+            findings.append(
+                Finding("rule", UNSUPPORTED, f"mentions rule {name} but no {which} belongs to it")
+            )
 
     bad_terms = sorted({m.group(0) for m in DENY.finditer(clean)})
     if bad_terms:
@@ -526,17 +574,18 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
     from pipeline import claimagg
 
     facts = claimagg.episode_facts(members, tcs)
-    named = [n for n in rule_names if n.lower() in lowered]
-    agg, handled, class_used = claimagg.check_aggregates(clean, named, set(tids), facts)
+    named = mentioned_rules
+    agg, handled, class_used = claimagg.check_aggregates(clean, named, set(scope_tids), facts)
     findings += agg
     of_form = class_used
     if not handled:
-        count_findings, of_form = _check_counts(clean, tids, tcs)
+        count_findings, of_form = _check_counts(clean, scope_tids, tcs)
         findings += count_findings
     if not of_form:
-        findings += _check_class(clean, tids, tcs)
-    findings += _check_direction(clean, by_track)
-    findings += _check_times(clean.replace(" RULE ", " "), cited)
+        findings += _check_class(clean, scope_tids, tcs)
+    findings += _check_direction(clean, scope_by_track)
+    if scope_cited:  # nothing to compare times with when every named track is missing
+        findings += _check_times(clean.replace(" RULE ", " "), scope_cited)
 
     if not findings:
         return UNCERTAIN, "no deterministic check applies to this statement; nothing was verified"

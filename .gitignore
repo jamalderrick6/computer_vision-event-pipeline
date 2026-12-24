@@ -14,3 +14,8 @@ data/clips/*
 .DS_Store
 data/frames/*
 !data/frames/.gitkeep
+
+# dev Postgres cluster and logs; report exports (listed in the README)
+.local/
+data/exports/*
+!data/exports/.gitkeep

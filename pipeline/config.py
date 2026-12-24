@@ -1,7 +1,15 @@
 import os
+from pathlib import Path
 
+# Default: the dev cluster from scripts/devdb.sh (port 5433). Never 5432, which another service
+# may own on a developer machine; use DATABASE_URL for anything else (e.g. docker-compose).
 DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql+psycopg://pipeline:pipeline@127.0.0.1:5432/pipeline"
+    "DATABASE_URL",
+    f"postgresql+psycopg://pipeline@127.0.0.1:{os.environ.get('PIPELINE_PGPORT', '5433')}"
+    "/pipeline_dev",
+)
+EXPORT_DIR = os.environ.get(
+    "EXPORT_DIR", str(Path(__file__).resolve().parents[1] / "data" / "exports")
 )
 YOLO_WEIGHTS = os.environ.get("YOLO_WEIGHTS", "models/yolo11n.pt")
 TRIGGERS_PATH = os.environ.get("TRIGGERS_PATH", "config/triggers.yaml")

@@ -11,12 +11,23 @@ uv sync                                   # Python 3.11 venv
 # weights (manual, AGPL-3.0, 5,613,764 bytes):
 mkdir -p models && curl -L -o models/yolo11n.pt \
   https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt
-docker compose up -d db && uv run alembic upgrade head
-uv run python -m pipeline.ingest --video data/videos/clip.mp4 --camera-id cam1 \
-  --start-time 2026-01-01T12:00:00+00:00
+make db-rebuild                           # dev Postgres + whole DB from the two clips (see below)
 uv run ruff check . && uv run pytest
 ```
 Rules (line crossing, zone entry) live in `config/triggers.yaml`; coordinates are pixels.
+
+**Dev database.** A Postgres 16 cluster (Homebrew) lives in `.local/pgdata` inside the project (git-ignored, survives temp-directory cleanup), on **port 5433** (override with `PIPELINE_PGPORT`; port 5432 is never used or touched). Databases `pipeline_dev` and `pipeline_test`, user `pipeline`, trust auth on 127.0.0.1 only. `DATABASE_URL` defaults to that cluster; `make db-url` prints it.
+
+| command | what it does |
+|---|---|
+| `make db-start` / `db-stop` / `db-status` | start, stop or report the cluster (only its own process) |
+| `make db-rebuild` | drop and recreate `pipeline_dev`, migrate, then for `cam_day` (start 2026-12-19T09:00+03:00, `data/videos/day_clip.mp4`) and `cam_night` (2026-12-19T21:00+03:00, `data/videos/night_clip.mp4`): register, ingest at `--vid-stride 2`, build episodes from `config/triggers.yaml`; leaves Postgres running |
+| `make export` | write every report to `data/exports/` (below) |
+
+Rebuilding is deterministic for events, boxes and class summaries (checked: the rebuilt `cam_day` episode matches `tests/fixtures/episode11.json`), but **database ids restart**, so episode and report ids differ between rebuilds. `docker-compose.yml` needs an explicit `DATABASE_URL` pointing at it.
+
+**Exports.** `python -m pipeline.export [--incident-id N] [--table]` writes one JSON per report to `data/exports/` (git-ignored; only `.gitkeep` is tracked) plus `index.json`: model, prompt version, `input_sha256` / `data_sha256` / `system_prompt_sha256`, tokens, latency, cost, per-attempt usage, every statement with its cited event ids, check status and reason, and the claim-check counts with `cited_track_coverage`. File names are `report_<id>_<creation time UTC>.json`, so a rebuilt database (ids restart) never overwrites an earlier export. `writer draft` and `claimcheck run` run the export automatically at the end; a failed export only warns. `python -m pipeline.claimcheck run --incident-id N` checks every non-failed report of one episode. `--table` prints one row per report: statements, supported, unsupported, uncertain, unchecked, `cited_track_coverage`, tokens in/out, latency, cost.
+
 Integration test (destructive, throwaway DB only): `TEST_DATABASE_URL=... uv run pytest -m integration`.
 
 ## Data
@@ -103,8 +114,8 @@ Both cameras fall below the 5-10 episodes target, and the episodes are not disti
   - The figures are counts of ByteTrack ids, not of vehicles: an id switch splits one vehicle in two, so "N distinct vehicles" is "N distinct track ids". Per-track direction uses the first and last event inside the episode only.
   - `cited_track_coverage` is reported but not a pass/fail gate: a statement can be `supported` while the report cites few tracks (report 1: 14 of 31 tracks, 0.4516; report 2: 31 of 31, 1.0).
   - The checker's miss and false-flag rates are still unmeasured. The 15 stored statements (`tests/fixtures/episode11.json`, drafted by Sonnet 5.5 and Opus 5.5 for one episode) are a **regression set**: they pin down what the checker does today and catch accidental changes, and several expectations were written after seeing the checker's output on them. They are **not an accuracy measure**; neither are the synthetic cases in the tests. Measuring accuracy needs independently labelled statements (Phase 6).
-- Database ids are not stable: the scratch Postgres was lost to a temp-directory cleanup and rebuilt from the clips with the documented commands. The rebuilt `cam_day` episode with window 21.0-27.52 s (now id 4, was 11) has events, bounding boxes and track class summaries identical to the stored snapshot; only the ids differ, so mentions of "episode 11" above mean that content. The two reports on it were lost with that database; their statements survive in the fixture and the token, latency and cost figures only in this README.
-- `docker-compose.yml` is **untested**: no Docker daemon was available in the dev environment. The Alembic migration was verified (up, down, up) against Postgres 16 from Homebrew instead.
+- Database ids are not stable: the scratch Postgres was lost to a temp-directory cleanup and rebuilt from the clips with the documented commands, and the dev database now lives in `.local/pgdata` and is rebuilt with `make db-rebuild` (ids restart each time; after the latest rebuild `cam_day` is episodes 1-4 and `cam_night` 5-7). The rebuilt `cam_day` episode with window 21.0-27.52 s (id 4, was 11) has events, bounding boxes and track class summaries identical to the stored snapshot; only the ids differ, so mentions of "episode 11" above mean that content. The two reports on it were lost with that database; their statements survive in the fixture and the token, latency and cost figures only in this README.
+- `docker-compose.yml` is **untested**: no Docker daemon was available in the dev environment. The Alembic migration was verified (up, down, up) against Postgres 16 from Homebrew instead. The dev database is the Homebrew cluster in `.local/pgdata`, not Docker.
 - The real YOLO + ByteTrack path has only been smoke-tested on a generated video (it ran, produced 0 events). **No run on real footage yet, so no detection or tracking quality is claimed.**
 - A track first seen already inside a zone does not fire `zone_entry`. An ID switch can fire it again or miss it.
 - `line_crossing` uses the bbox centre between consecutive frames; a detection gap spanning the line can miss a crossing.

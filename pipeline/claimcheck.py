@@ -813,7 +813,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pipeline.claimcheck")
     sub = ap.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run", help="check a report and store statuses (writes)")
-    run.add_argument("--report-id", type=int, required=True)
+    which = run.add_mutually_exclusive_group(required=True)
+    which.add_argument("--report-id", type=int)
+    which.add_argument(
+        "--incident-id",
+        type=int,
+        help="check every draft/checked report of this episode (failed ones are skipped)",
+    )
     run.add_argument(
         "--llm-check",
         action="store_true",
@@ -864,14 +870,29 @@ def main(argv: list[str] | None = None) -> int:
             except LLMConfigError as exc:
                 print(f"error: {exc}")
                 return 2
-        summary = check_report(s, args.report_id, llm=llm)
-        print(summary)
-        for st in s.scalars(
-            select(ReportStatement)
-            .where(ReportStatement.report_id == args.report_id)
-            .order_by(ReportStatement.position)
-        ):
-            print(f"{st.position}. [{st.check_status}] {st.text}\n     {st.check_reason}")
+        if args.report_id is not None:
+            report_ids = [args.report_id]
+        else:
+            report_ids = list(
+                s.scalars(
+                    select(Report.id)
+                    .where(Report.incident_id == args.incident_id)
+                    .where(Report.status.in_(("draft", "checked")))
+                    .order_by(Report.id)
+                )
+            )
+            print(f"episode {args.incident_id}: checking reports {report_ids}")
+        for rid in report_ids:
+            print(check_report(s, rid, llm=llm))
+            for st in s.scalars(
+                select(ReportStatement)
+                .where(ReportStatement.report_id == rid)
+                .order_by(ReportStatement.position)
+            ):
+                print(f"{st.position}. [{st.check_status}] {st.text}\n     {st.check_reason}")
+        from pipeline.export import auto_export
+
+        auto_export(s)
     return 0
 
 

@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 from sqlalchemy import StaticPool, create_engine
 
+from pipeline import config
 from pipeline.db import make_session_factory
 from pipeline.models import Base
 
@@ -29,3 +30,9 @@ def tiny_video(tmp_path):
     w.release()
     assert path.stat().st_size > 0
     return str(path)
+
+
+@pytest.fixture(autouse=True)
+def _exports_go_to_tmp(tmp_path, monkeypatch):
+    """draft and claimcheck runs export automatically: never into the real data/exports."""
+    monkeypatch.setattr(config, "EXPORT_DIR", str(tmp_path / "exports"))

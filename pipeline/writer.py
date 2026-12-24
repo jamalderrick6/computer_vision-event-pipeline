@@ -469,6 +469,10 @@ def main(argv: list[str] | None = None) -> int:
             .order_by(ReportStatement.position)
         ).all()
         print(format_report(rep, stmts))
+        if args.cmd == "draft":
+            from pipeline.export import auto_export
+
+            auto_export(s)
     return 0
 
 

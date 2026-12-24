@@ -83,6 +83,29 @@ class Finding:
     reason: str
 
 
+RE_CLAUSE_SPLIT = re.compile(
+    rf"\s*[;,]\s*|:\s+|\s+and\s+(?={_NUM}\b(?!\.\d)(?!\s*(?:s|sec|secs|seconds?)\b))"
+)
+# "between 21 and 27", "video seconds 21 and 27": the "and" joins the two ends of a time range
+RE_RANGE_OPEN = re.compile(
+    r"(?:\b(?:between|from)|\bvideo seconds?)\s+\d+(?:\.\d+)?(?:\s*(?:s|sec|secs|seconds?))?\s*$"
+)
+
+
+def split_clauses(text: str) -> list[str]:
+    """Clauses of a sentence: split on ';', ',' and on 'and <number>' ("13 ... and 12 ..."), but
+    never inside a time range. Shared by the count and the direction checks."""
+    out, last = [], 0
+    for m in RE_CLAUSE_SPLIT.finditer(text):
+        if m.group(0).strip() == "and" or m.group(0).lstrip().startswith("and"):
+            if RE_RANGE_OPEN.search(text[last : m.start()]):
+                continue
+        out.append(text[last : m.start()])
+        last = m.end()
+    out.append(text[last:])
+    return out
+
+
 def _num(tok: str) -> int:
     return int(tok) if tok.isdigit() else NUMBER_WORDS[tok]
 
@@ -247,6 +270,13 @@ def _check_class(clean, tids, tcs):
     return [Finding("class", SUPPORTED, "named class matches the stable dominant class")]
 
 
+RE_NO_DIRECTION = re.compile(
+    r"\b(?:no determinable direction|no (?:clear |reliable )?direction|undeterminable direction|"
+    r"unknown direction|direction (?:could not|cannot|can't|couldn't) be determined|"
+    r"direction (?:is|was) unknown|direction (?:is|was) not determinable)\b"
+)
+
+
 def _claimed_direction(clean: str):
     """Returns (label or None, ambiguous_reason or None)."""
     labels = set()
@@ -260,37 +290,89 @@ def _claimed_direction(clean: str):
             labels.add("_".join([*v, *h]) + "_frame")
     if re.search(r"\b(barely moved|hardly moved|little movement|did not move)\b", clean):
         labels.add("little_movement")
+    if RE_NO_DIRECTION.search(clean):
+        labels.add("unknown")
     if len(labels) > 1:
         return None, f"claims several directions ({', '.join(sorted(labels))}); cannot attribute"
     return (next(iter(labels)) if labels else None), None
 
 
 def _check_direction(clean, by_track):
-    label, problem = _claimed_direction(clean)
-    if problem:
-        return [Finding("direction", UNCERTAIN, problem)]
-    if label is None:
+    """Direction claims, read clause by clause. One distinct direction in the sentence: every
+    cited track must show it. Several: a clause that names a track ("..., among them tracked
+    vehicle 301") fixes that track's direction to the clause's own; any other cited track must
+    show one of the claimed directions."""
+    clauses = split_clauses(clean)
+    claims: list[tuple[int, str]] = []
+    problems = []
+    for i, c in enumerate(clauses):
+        label, problem = _claimed_direction(c)
+        if problem:
+            problems.append(problem)
+        elif label:
+            claims.append((i, label))
+    if problems:
+        return [Finding("direction", UNCERTAIN, "; ".join(problems))]
+    labels = sorted({lab for _, lab in claims})
+    if not labels:
         return []
-    bad, unknown, ok = [], [], []
+    expected: dict[int, set] = {}  # track id -> labels that are acceptable for it
+    if len(labels) > 1:
+        own = dict(claims)
+        current = None
+        for i, c in enumerate(clauses):
+            current = own.get(i, current)
+            if current is not None:
+                for t in _named_track_ids(c):
+                    expected[t] = {current}
+    allowed_all = set(labels)
+    bad, stray, unknown, ok = [], [], [], []
     for tid, evs in sorted(by_track.items()):
         got, _ = track_direction(evs)
-        (unknown if got == "unknown" else ok if got == label else bad).append((tid, got))
+        allowed = expected.get(tid, allowed_all)
+        if got in allowed:
+            ok.append((tid, got))
+        elif got == "unknown":
+            unknown.append((tid, allowed))
+        elif len(labels) > 1 and tid not in expected:
+            stray.append((tid, got))  # cannot tell which clause this track was cited for
+        else:
+            bad.append((tid, got, allowed))
     out = []
     if bad:
-        why = ", ".join(f"track {t} shows {g}" for t, g in bad)
-        out.append(Finding("direction", UNSUPPORTED, f"claims {label} but {why}"))
+        why = ", ".join(f"track {t} shows {g}" for t, g, _ in bad)
+        out.append(Finding("direction", UNSUPPORTED, f"claims {'/'.join(labels)} but {why}"))
+    if stray:
+        why = ", ".join(f"track {t} shows {g}" for t, g in stray)
+        out.append(
+            Finding(
+                "direction",
+                UNCERTAIN,
+                f"claims {', '.join(labels)} in separate clauses; the cited events of {why}, "
+                "which no clause claims, so the citation does not back the statement",
+            )
+        )
     if unknown:
         out.append(
             Finding(
                 "direction",
                 UNCERTAIN,
-                f"claims {label} but the cited events of track(s) "
+                f"claims {'/'.join(labels)} but the cited events of track(s) "
                 f"{_fmt_ids(t for t, _ in unknown)} do not include two observations "
                 "at different times",
             )
         )
-    if ok and not bad and not unknown:
-        out.append(Finding("direction", SUPPORTED, f"{label} matches the cited events"))
+    if ok and not bad and not stray and not unknown:
+        if len(labels) == 1:
+            out.append(Finding("direction", SUPPORTED, f"{labels[0]} matches the cited events"))
+        else:
+            out.append(
+                Finding(
+                    "direction",
+                    SUPPORTED,
+                    f"each cited track shows one of the claimed directions ({', '.join(labels)})",
+                )
+            )
     return out
 
 
@@ -302,6 +384,7 @@ RE_NOUN_AFTER = re.compile(rf"\s*(?:(?:to|and|-)\s*\d+(?:\.\d+)?\s*)?{_NOUN_WORD
 RE_DURATION_AFTER = re.compile(r"\s*,?\s*(apart|long|in duration)\b")
 DURATION_TOL_S = 0.06  # a duration stated to 1-2 decimals; coarser statements get half a unit
 RE_VIDEO_S = re.compile(r"\bvideo_s\s*[:=]?\s*(\d+(?:\.(\d+))?)(?![\w:])")
+RE_VIDEO_SECOND = re.compile(r"\bvideo seconds?\s+(\d+(?:\.(\d+))?)(?![\w:])")
 RE_RANGE_PRE = re.compile(
     r"(?<![\w.:])(\d+(?:\.(\d+))?)\s+(?:to|and|until|through)\s+(\d+(?:\.(\d+))?)"
     r"\s*(?:s|sec|secs|second|seconds)\b(?!\w)"
@@ -361,6 +444,13 @@ def _parse_unit_times(text: str):
         point(m.start(1), v, d, f"video_s {v:g}", "")
         spans.append((m.start(), m.end()))
         continuation(m.end(), m.start(1), v, d)
+    for m in RE_VIDEO_SECOND.finditer(
+        text
+    ):  # "video second 25.36", "video seconds 21.36 and 27.12"
+        v, d = float(m.group(1)), len(m.group(2) or "")
+        point(m.start(1), v, d, f"video second {v:g}", "")
+        spans.append((m.start(), m.end()))
+        continuation(m.end(), m.start(1), v, d)
     durations: dict[int, bool] = {}
     for m in RE_SECONDS.finditer(text):
         v, d = float(m.group(1)), len(m.group(2) or "")
@@ -390,6 +480,23 @@ def _unparsed_time_tokens(leftover: str) -> list[str]:
         if not any(m.group(0) in f for f in found):
             found.append(m.group(0))
     return found
+
+
+def _times_without_events(text):
+    """A statement that cites only aggregate keys but states a time: nothing to compare it with."""
+    tokens, leftover, _ = _parse_unit_times(RE_WALL.sub(" ", text))
+    stated = [t[2] for t in tokens] + _unparsed_time_tokens(leftover) + RE_WALL.findall(text)
+    if not stated:
+        return []
+    shown = ", ".join(f"'{t if isinstance(t, str) else ':'.join(t[:3])}'" for t in stated)
+    return [
+        Finding(
+            "time",
+            UNCERTAIN,
+            f"states a time ({shown}) but cites no event with that time; an aggregate key is not "
+            "evidence for a time (only a rule key's own events are)",
+        )
+    ]
 
 
 def _check_times(text, cited):
@@ -493,13 +600,30 @@ def _named_track_ids(clean: str) -> list[int]:
     return list(dict.fromkeys(out))
 
 
-def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackClass]):
+def check_statement(
+    text: str, event_ids, members: dict, tcs: dict[int, TrackClass], aggregate_keys=()
+):
     """Pure. members: {event id: event}, tcs: {track id: TrackClass} for the whole episode.
-    Returns (status, reason)."""
+    `aggregate_keys` (writer-v3) are resolved to the member events of the aggregate they name:
+    those events count as cited for tracks, directions, classes and rules, but NOT for times (a
+    whole-episode key would make any time "match"); a time needs an explicitly cited event or a
+    rule key whose events are the rule's own. Returns (status, reason)."""
     missing = [i for i in event_ids if i not in members]
     if missing:
         return UNSUPPORTED, f"cites event ids that are not in this episode: {_fmt_ids(missing)}"
-    cited = [members[i] for i in event_ids]
+    from pipeline import claimagg
+
+    facts = claimagg.episode_facts(members, tcs)
+    keys = list(dict.fromkeys(aggregate_keys or ()))
+    catalog = claimagg.aggregate_catalog(facts, tcs) if keys else {}
+    bad_keys = [k for k in keys if k not in catalog]
+    if bad_keys:
+        return UNSUPPORTED, (
+            f"cites aggregate keys that this episode does not have: {', '.join(bad_keys)}"
+        )
+    resolved = set(event_ids) | {i for k in keys for i in catalog[k]["event_ids"]}
+    time_ids = set(event_ids) | claimagg.rule_key_event_ids(catalog, keys)
+    cited = [members[i] for i in sorted(resolved)]
     by_track: dict[int, list] = {}
     for e in cited:
         if e.track_id is not None:
@@ -548,6 +672,29 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
         scope_by_track = {t: v for t, v in by_track.items() if t in named_ids}
         scope_tids = sorted(scope_by_track)
         scope_cited = [e for e in cited if e.track_id in scope_by_track]
+    time_cited = [
+        e
+        for e in (members[i] for i in sorted(time_ids))
+        if not named_ids or e.track_id in scope_by_track
+    ]
+
+    if named_ids and claimagg.RE_UNRELIABLE.search(clean):
+        # "... had no reliable class, including tracked vehicle 384": the named track must be one
+        for t in (t for t in named_ids if t in facts.tracks):
+            if t in facts.nonstable:
+                state = tcs[t].state if t in tcs else "no class summary"
+                findings.append(
+                    Finding("class", SUPPORTED, f"track {t} has no reliable class ({state})")
+                )
+            else:
+                findings.append(
+                    Finding(
+                        "class",
+                        UNSUPPORTED,
+                        f"says track {t} has no reliable class but it is stable "
+                        f"{facts.dominant[t]}",
+                    )
+                )
 
     for name in mentioned_rules:
         if any(e.rule_name == name for e in scope_cited):
@@ -571,9 +718,6 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
 
     # Whole-window claims are compared with the episode's real figures (lazy import: claimagg
     # builds on this module's regexes). If it read a count, the cited-track count check is skipped.
-    from pipeline import claimagg
-
-    facts = claimagg.episode_facts(members, tcs)
     named = mentioned_rules
     agg, handled, class_used = claimagg.check_aggregates(clean, named, set(scope_tids), facts)
     findings += agg
@@ -581,11 +725,29 @@ def check_statement(text: str, event_ids, members: dict, tcs: dict[int, TrackCla
     if not handled:
         count_findings, of_form = _check_counts(clean, scope_tids, tcs)
         findings += count_findings
+    class_keys = {k.split(":", 2)[2] for k in keys if k.startswith("agg:stable_class:")}
+    if class_keys:  # the class words must be those of the class aggregates the statement cites
+        said = {CLASS_WORDS[w] for w in re.findall(r"\b\w+\b", clean) if w in CLASS_WORDS}
+        if said - class_keys:
+            findings.append(
+                Finding(
+                    "class",
+                    UNSUPPORTED,
+                    f"names {sorted(said - class_keys)} but the cited class aggregates are for "
+                    f"{sorted(class_keys)}",
+                )
+            )
+        elif said:
+            findings.append(
+                Finding("class", SUPPORTED, "named class matches the cited class aggregate key")
+            )
     if not of_form:
         findings += _check_class(clean, scope_tids, tcs)
     findings += _check_direction(clean, scope_by_track)
-    if scope_cited:  # nothing to compare times with when every named track is missing
-        findings += _check_times(clean.replace(" RULE ", " "), scope_cited)
+    if time_cited:  # nothing to compare times with when every named track is missing
+        findings += _check_times(clean.replace(" RULE ", " "), time_cited)
+    elif keys:
+        findings += _times_without_events(clean.replace(" RULE ", " "))
 
     if not findings:
         return UNCERTAIN, "no deterministic check applies to this statement; nothing was verified"
@@ -673,20 +835,34 @@ def cited_track_coverage(session, report_id: int) -> dict:
     if rep is None:
         raise ValueError(f"no report {report_id}")
     inc = session.get(Incident, rep.incident_id)
-    members, _ = _episode_inputs(session, inc)
+    members, tcs = _episode_inputs(session, inc)
     in_episode = {e.track_id for e in members.values() if e.track_id is not None}
-    cited_ids = {
-        i
-        for st in session.scalars(
-            select(ReportStatement).where(ReportStatement.report_id == rep.id)
-        )
-        for i in st.event_ids
-    }
+    from pipeline import claimagg
+
+    sts = session.scalars(select(ReportStatement).where(ReportStatement.report_id == rep.id)).all()
+    cited_ids = {i for st in sts for i in st.event_ids}
     cited = {members[i].track_id for i in cited_ids if i in members} - {None}
+    # tracks reached through aggregate keys (writer-v3); reported separately because citing
+    # "agg:distinct_tracks" reaches every track without pointing at any single event
+    keys = {k for st in sts for k in (st.aggregate_keys or [])}
+    via_keys: set = set()
+    if keys:
+        catalog = claimagg.aggregate_catalog(claimagg.episode_facts(members, tcs), tcs)
+        via_keys = {
+            members[i].track_id
+            for k in keys
+            if k in catalog
+            for i in catalog[k]["event_ids"]
+            if i in members
+        } - {None}
+    n = len(in_episode)
     return {
         "cited_tracks": len(cited),
-        "episode_tracks": len(in_episode),
-        "cited_track_coverage": round(len(cited) / len(in_episode), 4) if in_episode else None,
+        "episode_tracks": n,
+        "cited_track_coverage": round(len(cited) / n, 4) if n else None,
+        "cited_track_coverage_incl_aggregate_keys": (
+            round(len(cited | via_keys) / n, 4) if n else None
+        ),
     }
 
 
@@ -704,7 +880,7 @@ def replay_report(session, report_id: int) -> list[dict]:
         .where(ReportStatement.report_id == rep.id)
         .order_by(ReportStatement.position)
     ):
-        new, why = check_statement(st.text, st.event_ids, members, tcs)
+        new, why = check_statement(st.text, st.event_ids, members, tcs, st.aggregate_keys or [])
         rows.append(
             {
                 "report_id": rep.id,
@@ -756,6 +932,7 @@ def export_fixture(session, incident_id: int, report_ids: list[int]) -> dict:
                 "position": st.position,
                 "text": st.text,
                 "event_ids": st.event_ids,
+                "aggregate_keys": st.aggregate_keys or [],
                 "stored_status": st.check_status,
             }
             for rid in report_ids
@@ -787,7 +964,9 @@ def check_report(session, report_id: int, *, llm: LLMClient | None = None) -> di
     ).all()
     calls = []
     for st in stmts:
-        status, reason = check_statement(st.text, st.event_ids, members, tcs)
+        status, reason = check_statement(
+            st.text, st.event_ids, members, tcs, st.aggregate_keys or []
+        )
         if llm is not None and status == SUPPORTED:
             verdict, why, call = _llm_judge(llm, st, rep.raw_output["input"])
             calls.append(call)

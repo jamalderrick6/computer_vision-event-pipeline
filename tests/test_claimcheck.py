@@ -226,6 +226,7 @@ def test_check_report_stores_status_and_reason(ctx):
         "cited_tracks": 1,
         "episode_tracks": 3,
         "cited_track_coverage": 0.3333,
+        "cited_track_coverage_incl_aggregate_keys": 0.3333,
     }
     assert rep.raw_output["claim_check"]["cited_track_coverage"] == 0.3333  # stored with the report
     assert rep.raw_output["input"] == {"events": [], "tracks": []}  # existing keys are kept
@@ -456,6 +457,7 @@ def test_cited_track_coverage_is_distinct_cited_tracks_over_episode_tracks(ctx):
         "cited_tracks": 2,
         "episode_tracks": 3,
         "cited_track_coverage": 0.6667,
+        "cited_track_coverage_incl_aggregate_keys": 0.6667,
     }
     rep2 = _report(session, inc, [("a", t1[:1] + t2[:1] + t3[:1])])
     assert cited_track_coverage(session, rep2.id)["cited_track_coverage"] == 1.0

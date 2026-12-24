@@ -40,7 +40,12 @@ def _coverage(session, report_id: int) -> dict:
     try:
         return cited_track_coverage(session, report_id)
     except (ValueError, StopIteration):  # episode without events
-        return {"cited_tracks": None, "episode_tracks": None, "cited_track_coverage": None}
+        return {
+            "cited_tracks": None,
+            "episode_tracks": None,
+            "cited_track_coverage": None,
+            "cited_track_coverage_incl_aggregate_keys": None,
+        }
 
 
 def report_record(session, rep: Report) -> dict:
@@ -91,6 +96,7 @@ def report_record(session, rep: Report) -> dict:
                 "position": s.position,
                 "text": s.text,
                 "event_ids": s.event_ids,
+                "aggregate_keys": s.aggregate_keys or [],
                 "check_status": s.check_status,
                 "check_reason": s.check_reason,
                 "edited_by_operator": s.edited_by_operator,

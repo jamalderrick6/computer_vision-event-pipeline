@@ -146,7 +146,7 @@ def test_prompts_v1_untouched_v2_says_quote_never_count(session, episode):
     # everything outside the counting rules is shared with v1
     for keep in ("OUTPUT", "incident, accident or violation", "class_uncertain", "video_s"):
         assert keep in SYSTEM_PROMPT and keep in SYSTEM_PROMPT_V2
-    assert set(PROMPTS) == {"writer-v1", "writer-v2"}
+    assert set(PROMPTS) == {"writer-v1", "writer-v2", "writer-v3"}
 
 
 def _statements(session, inc, texts):

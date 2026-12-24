@@ -107,6 +107,9 @@ class ReportStatement(Base):
     position: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     event_ids: Mapped[list] = mapped_column(JSONType)  # JSON list of ints (no FK enforcement)
+    # writer-v3: aggregate keys ("agg:direction:right_frame") the statement cites; the checker
+    # resolves each to the member events of that aggregate. [] for writer-v1/v2 statements.
+    aggregate_keys: Mapped[list] = mapped_column(JSONType, default=list, server_default="[]")
     check_status: Mapped[str | None] = mapped_column(String)  # supported/unsupported/uncertain
     check_reason: Mapped[str | None] = mapped_column(Text)
     edited_by_operator: Mapped[bool] = mapped_column(Boolean, default=False)

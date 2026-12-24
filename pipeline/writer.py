@@ -125,11 +125,97 @@ def _derive_v2(v1: str) -> str:
 
 
 SYSTEM_PROMPT_V2 = _derive_v2(SYSTEM_PROMPT)
+
+
+def _derive_v3(v2: str) -> str:
+    """writer-v3 = writer-v2 with: one claim per statement, times written as "21.04 s" and copied
+    from a cited event, and whole-episode figures cited by aggregate KEY ("aggregate_keys") instead
+    of by hand-picked events. Each replacement must hit exactly once (checked at import)."""
+    out_start, out_end = v2.index("OUTPUT\n"), v2.index("\n\nRULES")
+    output = (
+        "OUTPUT\n"
+        "Reply with a JSON array and nothing else: no prose, no markdown fences. Each element is "
+        "an object with exactly three keys:\n"
+        '  "text": one short factual sentence that makes ONE claim.\n'
+        '  "event_ids": an array of integer ids copied from the "events" list that support the '
+        "sentence (it may be empty only when aggregate_keys is not). Cite the smallest set that "
+        'supports it. Never cite an id that is not in "events".\n'
+        '  "aggregate_keys": an array of keys copied from the "aggregates" block ("agg:..."), '
+        "one for each whole-episode figure the sentence quotes (empty when it quotes none). A key "
+        "stands for all the events of the tracks it counts; cite exactly the key of the group the "
+        "figure counts, never another.\n"
+        "Write 3 to 12 statements. If the events support fewer, write fewer."
+    )
+    out = v2[:out_start] + output + v2[out_end:]
+    edits = [
+        (
+            'must be copied exactly from the "aggregates" block.',
+            'must be copied exactly from the "value" of an entry of the "aggregates" block.',
+        ),
+        (
+            "A statement that quotes an aggregate figure cites at least one event of the group it "
+            "counts (for a rule count, events of that rule).",
+            "A statement that quotes an aggregate figure cites that aggregate's key in "
+            '"aggregate_keys".',
+        ),
+        (
+            'takes its numbers from "aggregates" (stable_class_counts and distinct_tracks), e.g. '
+            '"N of the M tracked vehicles were consistently classified as cars".',
+            'takes its numbers from "aggregates" (the "agg:stable_class:<class>" entries), e.g. '
+            '"N tracked vehicles were consistently classified as cars".',
+        ),
+        (
+            'Counts of tracks per direction come from "aggregates.direction_counts"; "unknown" is '
+            "not a direction.",
+            'Counts of tracks per direction come from the "agg:direction:<label>" entries of '
+            '"aggregates"; "unknown" is not a direction, so state no count for it.',
+        ),
+        (
+            'How many tracks crossed or entered comes from "aggregates.rule_events" '
+            "(distinct_tracks).",
+            'How many tracks crossed or entered comes from the "agg:rule:<kind>:<rule_name>" entry '
+            'of "aggregates".',
+        ),
+        (
+            "State a duration only as last minus first of the cited events.",
+            "State a duration only as last minus first of the cited events. Write every time as "
+            'seconds with two decimals followed by " s", e.g. "21.04 s", copied from the "video_s" '
+            'of an event you list in event_ids; never write "video second", "video seconds" '
+            'or "video_s". A time is not evidenced by an aggregate key (except an '
+            '"agg:rule:..." key, whose events are the rule\'s own events), so cite the event.',
+        ),
+        (
+            "7. Do not write a statement the events do not support.",
+            "7. Do not write a statement the events do not support.\n"
+            "8. One claim per statement: one figure, or one class, or one direction, or one named "
+            'track. Never join several figures with "and" or commas; write another statement '
+            "instead.",
+        ),
+        (
+            '"aggregates": {...}, "tracks": [...], "events": [...]}. "aggregates" holds '
+            "whole-episode figures computed in code: distinct_tracks, tracks_with_stable_class, "
+            "stable_class_counts, tracks_without_reliable_class (tracks_class_uncertain + "
+            "tracks_insufficient_observations), direction_counts and rule_events. Each track has",
+            '"aggregates": {...}, "tracks": [...], "events": [...]}. "aggregates" maps each key '
+            'to {"what", "value", "event_ids"}: a whole-episode figure computed in code and the '
+            'events of the tracks it counts. Quote "value" and cite the key. Each track has',
+        ),
+    ]
+    for old, new in edits:
+        assert out.count(old) == 1, f"writer-v3 edit does not apply: {old[:50]!r}"
+        out = out.replace(old, new)
+    return out
+
+
+SYSTEM_PROMPT_V3 = _derive_v3(SYSTEM_PROMPT_V2)
 # version -> (system prompt, whether the writer input carries the "aggregates" block)
 PROMPTS: dict[str, tuple[str, bool]] = {
     "writer-v1": (SYSTEM_PROMPT, False),
     "writer-v2": (SYSTEM_PROMPT_V2, True),
+    "writer-v3": (SYSTEM_PROMPT_V3, True),
 }
+# versions whose aggregates are keyed (citable) and whose statements carry "aggregate_keys"
+KEYED_AGGREGATES = {"writer-v3"}
 
 
 class DraftRejected(ValueError):
@@ -213,15 +299,14 @@ def build_writer_input(session, incident_id: int, prompt_version: str | None = N
         if e.rule_name:
             row["rule_name"] = e.rule_name
         events.append(row)
-    aggregates = (
-        {
-            "aggregates": claimagg.episode_aggregates(
-                claimagg.episode_facts({e.id: e for e in members}, tcs), tcs
-            )
-        }
-        if with_aggregates
-        else {}
-    )
+    version = resolve_prompt(prompt_version)[0]
+    facts = claimagg.episode_facts({e.id: e for e in members}, tcs) if with_aggregates else None
+    if not with_aggregates:
+        aggregates = {}
+    elif version in KEYED_AGGREGATES:
+        aggregates = {"aggregates": claimagg.aggregate_catalog(facts, tcs)}
+    else:
+        aggregates = {"aggregates": claimagg.episode_aggregates(facts, tcs)}
     return {
         "episode": {
             "episode_id": inc.id,
@@ -238,32 +323,47 @@ def build_writer_input(session, incident_id: int, prompt_version: str | None = N
     }
 
 
-def parse_statements(text: str, valid_ids: set[int]) -> list[dict]:
-    """Strict contract: a non-empty JSON array of {"text": str, "event_ids": [int, ...]} with
-    exactly those two keys, non-empty event_ids, every id in the episode. No fences, no prose."""
+def parse_statements(
+    text: str, valid_ids: set[int], valid_keys: set[str] | None = None
+) -> list[dict]:
+    """Strict contract. Without `valid_keys` (writer-v1/v2): a non-empty JSON array of
+    {"text": str, "event_ids": [int, ...]} with exactly those two keys, non-empty event_ids, every
+    id in the episode. With `valid_keys` (writer-v3): exactly "text", "event_ids" and
+    "aggregate_keys"; event_ids may be empty only when aggregate_keys is not; every key must be
+    one of `valid_keys`. No fences, no prose."""
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise DraftRejected(f"output is not valid JSON ({exc.msg} at char {exc.pos})") from exc
     if not isinstance(data, list) or not data:
         raise DraftRejected("output must be a non-empty JSON array of statements")
+    keyed = valid_keys is not None
+    want = {"text", "event_ids", "aggregate_keys"} if keyed else {"text", "event_ids"}
     out = []
     for i, item in enumerate(data, 1):
-        if not isinstance(item, dict) or set(item) != {"text", "event_ids"}:
-            raise DraftRejected(
-                f"statement {i} must be an object with exactly 'text' and 'event_ids'"
-            )
+        if not isinstance(item, dict) or set(item) != want:
+            names = " and ".join(f"'{k}'" for k in sorted(want))
+            raise DraftRejected(f"statement {i} must be an object with exactly {names}")
         t, ids = item["text"], item["event_ids"]
+        keys = item.get("aggregate_keys", [])
         if not isinstance(t, str) or not t.strip():
             raise DraftRejected(f"statement {i} has empty or non-string 'text'")
-        if not isinstance(ids, list) or not ids:
+        if not isinstance(ids, list) or (not ids and not (keyed and keys)):
             raise DraftRejected(f"statement {i} has no event_ids")
         if not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
             raise DraftRejected(f"statement {i}: event_ids must be integers")
         unknown = sorted(set(ids) - valid_ids)
         if unknown:
             raise DraftRejected(f"statement {i} cites ids not in the episode's events: {unknown}")
-        out.append({"text": t.strip(), "event_ids": list(dict.fromkeys(ids))})
+        st = {"text": t.strip(), "event_ids": list(dict.fromkeys(ids))}
+        if keyed:
+            if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                raise DraftRejected(f"statement {i}: aggregate_keys must be an array of strings")
+            bad = sorted(set(keys) - valid_keys)
+            if bad:
+                raise DraftRejected(f"statement {i} cites aggregate keys that do not exist: {bad}")
+            st["aggregate_keys"] = list(dict.fromkeys(keys))
+        out.append(st)
     return out
 
 
@@ -282,6 +382,7 @@ def draft_report(
     version, system, _ = resolve_prompt(prompt_version)
     inp = build_writer_input(session, incident_id, version)
     valid = {e["id"] for e in inp["events"]}
+    valid_keys = set(inp["aggregates"]) if version in KEYED_AGGREGATES else None
     data_json = json.dumps(inp, separators=(",", ":"))
     base = "Episode data (JSON):\n" + data_json
     attempts: list[dict] = []
@@ -328,7 +429,7 @@ def draft_report(
         try:
             if resp.stop_reason in ("max_tokens", "refusal"):
                 raise DraftRejected(f"model stopped with stop_reason={resp.stop_reason}")
-            statements = parse_statements(resp.text, valid)
+            statements = parse_statements(resp.text, valid, valid_keys)
             rec["ok"] = True
             attempts.append(rec)
             log.info(
@@ -381,7 +482,11 @@ def draft_report(
     for pos, st in enumerate(statements or [], 1):
         session.add(
             ReportStatement(
-                report_id=report.id, position=pos, text=st["text"], event_ids=st["event_ids"]
+                report_id=report.id,
+                position=pos,
+                text=st["text"],
+                event_ids=st["event_ids"],
+                aggregate_keys=st.get("aggregate_keys", []),
             )
         )
     session.commit()
@@ -421,7 +526,8 @@ def format_report(rep: Report, statements) -> str:
     )
     for st in statements:
         chk = f"  [{st.check_status}: {st.check_reason}]" if st.check_status else ""
-        lines.append(f"  {st.position}. {st.text}  ids={st.event_ids}{chk}")
+        keys = f" keys={st.aggregate_keys}" if st.aggregate_keys else ""
+        lines.append(f"  {st.position}. {st.text}  ids={st.event_ids}{keys}{chk}")
     return "\n".join(lines)
 
 

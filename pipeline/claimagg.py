@@ -34,8 +34,10 @@ from pipeline.claimcheck import (
     UNSUPPORTED,
     Finding,
     _claimed_direction,
+    _named_track_ids,
     _num,
     _parse_unit_times,
+    split_clauses,
 )
 from pipeline.tracks import CLASS_UNCERTAIN, STABLE, track_direction
 
@@ -63,10 +65,23 @@ RE_WINDOW_CUE = re.compile(
     r"|\boverall\b|\bdistinct\b"
 )
 RE_STABLE_CUE = re.compile(r"\b(stable class(?:es)?|class-stable|consistently|reliably)\b")
+RE_UNRELIABLE = re.compile(
+    r"\b(?:no|without|lacking|lacked)\s+(?:a\s+|any\s+)?(?:reliable|stable|determinable|consistent|"
+    r"clear)?\s*class(?:es)?\b|\bunreliable class(?:es)?\b|\bnot (?:consistently|reliably) "
+    r"classified\b|\bclass(?:es)? (?:was|were) (?:not|un) ?(?:reliable|stable)\b"
+)
+RE_HAS_STABLE = re.compile(r"\b(?:had|have|has)\s+(?:a\s+)?stable class(?:es)?\b")
 RE_STABLE_Q = re.compile(r"\bwith (?:a )?stable class(?:es)?\b|\bclass-stable\b")
 RE_PRESENCE = re.compile(
     r"\b(appear\w*|seen|tracked|present|detected|observed|visible|identified|recorded|"
     r"entered the (?:frame|scene|window)|in the (?:frame|window|episode|clip))\b"
+)
+# a clause that starts with a bare number and a verb continues the previous subject: "..., and 12
+# were moving right in the frame", "4 barely moved", "2 had no determinable direction"
+RE_BARE_COUNT = re.compile(
+    rf"^\s*(?:and\s+)?{_NUM}\s+(?=(?:were|was|are|is|had|have|has|did|also|barely|hardly|moved|"
+    r"moving|entered|crossed|appeared|stayed|remained|showed|headed|travell?ed|went|stopped|"
+    r"seen|observed|not)\b)"
 )
 RE_RULE_VERB = re.compile(r"\b(entered|enter|crossed|cross|crossing|triggered|passed|passing)\b")
 RE_ID_BEFORE = re.compile(r"\b(vehicle|track|id|no\.?|#)\s*$")
@@ -126,6 +141,60 @@ def episode_aggregates(f: EpisodeFacts, tcs: dict) -> dict:
     }
 
 
+def aggregate_catalog(f: EpisodeFacts, tcs: dict) -> dict[str, dict]:
+    """writer-v3: every whole-episode aggregate with a citable key. {key: {"what", "value",
+    "event_ids"}}; event_ids are the member events, i.e. every episode event of each member track
+    (for a rule key: the rule's own events). The writer cites a key; the checker resolves it with
+    THIS function, so the evidence a key stands for is computed once, in code."""
+    by_track: dict[int, list[int]] = defaultdict(list)
+    for e in f.events:
+        by_track[e.track_id].append(e.id)
+
+    def of_tracks(what: str, tracks: set) -> dict:
+        ids = sorted(i for t in tracks for i in by_track[t])
+        return {"what": what, "value": len(tracks), "event_ids": ids}
+
+    cat = {
+        "agg:distinct_tracks": of_tracks("distinct tracked vehicles in the episode", f.tracks),
+        "agg:stable_class_tracks": of_tracks("tracks with a stable class", f.stable),
+    }
+    for cls in sorted({f.dominant[t] for t in f.stable}):
+        cat[f"agg:stable_class:{cls}"] = of_tracks(
+            f"tracks with a stable class that is {cls}",
+            {t for t in f.stable if f.dominant[t] == cls},
+        )
+    uncertain = {t for t in f.nonstable if t in tcs and tcs[t].state == CLASS_UNCERTAIN}
+    cat["agg:no_reliable_class"] = of_tracks("tracks without a reliable class", f.nonstable)
+    cat["agg:class_uncertain"] = of_tracks("tracks whose class is uncertain", uncertain)
+    cat["agg:insufficient_observations"] = of_tracks(
+        "tracks with too few observations to judge a class", f.nonstable - uncertain
+    )
+    for d in sorted(set(f.direction.values())):
+        cat[f"agg:direction:{d}"] = of_tracks(
+            "tracks whose direction could not be determined"
+            if d == "unknown"
+            else f"tracks with image direction {d}",
+            {t for t, v in f.direction.items() if v == d},
+        )
+    rules: dict[tuple[str, str], list] = defaultdict(list)
+    for e in f.events:
+        if e.rule_name:
+            rules[(e.kind, e.rule_name)].append(e)
+    for (kind, rule), evs in sorted(rules.items()):
+        cat[f"agg:rule:{kind}:{rule}"] = {
+            "what": f"distinct tracks with a {kind} on rule {rule} (the events listed are those "
+            f"{kind} events)",
+            "value": len({e.track_id for e in evs}),
+            "event_ids": sorted(e.id for e in evs),
+        }
+    return cat
+
+
+def rule_key_event_ids(catalog: dict, keys) -> set:
+    """Events of the rule keys among `keys`: the only aggregate evidence a time claim may use."""
+    return {i for k in keys if k.startswith("agg:rule:") for i in catalog[k]["event_ids"]}
+
+
 @dataclass(frozen=True)
 class Filt:
     cls: str | None = None
@@ -135,6 +204,7 @@ class Filt:
     rule_kind: str | None = None
     point: tuple | None = None  # (video second, tolerance)
     window: tuple | None = None  # (low, high, tolerance)
+    unreliable: bool = False  # tracks without a reliable class (class_uncertain + insufficient)
 
 
 def figure(f: EpisodeFacts, flt: Filt, restrict: set | None = None) -> tuple[int, int]:
@@ -156,6 +226,8 @@ def figure(f: EpisodeFacts, flt: Filt, restrict: set | None = None) -> tuple[int
         cand = {t for t in cand if f.direction.get(t) == flt.direction}
     if flt.stable_only:
         cand &= f.stable
+    if flt.unreliable:
+        cand &= f.nonstable
     if restrict is not None:
         cand &= restrict
     if flt.cls:
@@ -171,8 +243,12 @@ def describe(flt: Filt) -> str:
         base = f"stable {flt.cls} tracks" if flt.stable_only else f"{flt.cls} tracks"
     elif flt.stable_only:
         base = "stable tracks"
+    if flt.unreliable:
+        base = "tracks without a reliable class"
     if flt.direction == "little_movement":
         base += " with little movement"
+    elif flt.direction == "unknown":
+        base += " with no determinable direction"
     elif flt.direction:
         base += f" moving {flt.direction}"
     if flt.rule:
@@ -226,14 +302,13 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
     the cited-track count check must not also judge it."""
     out: list[Finding] = []
     class_used = False
+    named_ids = set(_named_track_ids(clean))
     window_cue = bool(RE_WINDOW_CUE.search(clean))
     stable_sentence = bool(RE_STABLE_CUE.search(clean))
     # clauses: split on , ; and on "and <number>" so that "13 ... down-right and 12 ... right"
-    # are read as two claims. A bare marker clause ("among them,") applies to the next clause.
-    clauses = re.split(
-        rf"\s*[;,]\s*|\s+and\s+(?={_NUM}\b(?!\.\d)(?!\s*(?:s|sec|secs|seconds?)\b))", clean
-    )
-    clauses = [c for c in clauses if c is not None]
+    # are read as two claims (never inside a time range). A bare marker clause ("among them,")
+    # applies to the next clause.
+    clauses = split_clauses(clean)
     parsed = [_clause_times(c) for c in clauses]
     subset_flags = []
     for i, c in enumerate(clauses):
@@ -274,8 +349,12 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                     kind = next(iter(kinds))
                 else:
                     problem = f"cannot tell which kind of event of rule {rule} is meant"
-        stable_q = bool(RE_STABLE_Q.search(clause_text))
-        return direction, rule, kind, stable_q, problem
+        unreliable = bool(RE_UNRELIABLE.search(clause_text))
+        stable_q = (
+            bool(RE_STABLE_Q.search(clause_text) or RE_HAS_STABLE.search(clause_text))
+            and not unreliable
+        )
+        return direction, rule, kind, stable_q, unreliable, problem
 
     def evaluate(
         n, clause_idx, clause_text, remainder, universe_stable=False, cls=None, pair=False
@@ -288,7 +367,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                 "statement: it may be a part of that group (a subset) or an episode-wide figure",
             )
             return
-        direction, rule, kind, stable_q, problem = read_filters(clause_text, remainder)
+        direction, rule, kind, stable_q, unreliable, problem = read_filters(clause_text, remainder)
         if problem:
             emit(UNCERTAIN, f"count of {n}: {problem}")
             return
@@ -301,11 +380,21 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                 emit(UNCERTAIN, f"count of {n}: several classes named in one clause")
                 return
             cls = next(iter(clause_classes), None)
+        if cls and unreliable:
+            emit(UNCERTAIN, f"count of {n}: names a class and 'no reliable class' together")
+            return
         if cls:
             class_used = True
             stable_only = stable_only or stable_sentence
-        flt = Filt(cls=cls, stable_only=stable_only, direction=direction, rule=rule, rule_kind=kind)
-        has_cond = bool(cls or stable_only or direction or rule)
+        flt = Filt(
+            cls=cls,
+            stable_only=stable_only,
+            direction=direction,
+            rule=rule,
+            rule_kind=kind,
+            unreliable=unreliable,
+        )
+        has_cond = bool(cls or stable_only or direction or rule or unreliable)
         if not pair and (has_cond or not (window_cue or RE_PRESENCE.search(remainder))):
             prior_restricted = True
         points, ranges_c, _ = parsed[clause_idx]
@@ -356,6 +445,7 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                 rule=rule,
                 rule_kind=kind,
                 window=(lo_t, hi_t, tol),
+                unreliable=unreliable,
             )
             whole = judge(n, *figure(f, flt), flt)
             ranged = judge(n, *figure(f, wflt), wflt)
@@ -366,23 +456,41 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
     universe_stable = False
     for ci, clause in enumerate(clauses):
         text = parsed[ci][2]  # time tokens blanked out
+        emitted_before = len(out)
         # --- "N of the M ..." forward form -----------------------------------------------------
+        # M is the universe (all tracks, or the stable ones when the clause says so). What N counts
+        # is read from the rest of the clause: a class ("... classified as cars"), "a stable class",
+        # or "no reliable class". Wording with none of these falls back to the one class the
+        # sentence names; otherwise the statement stays uncertain.
         for m in list(RE_OF.finditer(text)):
             n, mm, noun = _num(m.group(1)), _num(m.group(2)), m.group(3)
             universe_any = True
             text = text[: m.start()] + " " * (m.end() - m.start()) + text[m.end() :]
-            stable_q = bool(RE_STABLE_Q.search(clause)) or stable_sentence
-            ufl = Filt(stable_only=bool(RE_STABLE_Q.search(clause)))
-            out_u = judge(mm, *figure(f, ufl), ufl)
-            emit(*out_u)
-            cls = CLASS_WORDS.get(noun) or (
-                next(iter(classes_in_text)) if len(classes_in_text) == 1 else None
-            )
+            stable_u = bool(RE_STABLE_Q.search(clause)) and not RE_UNRELIABLE.search(clause)
+            ufl = Filt(stable_only=stable_u)
+            emit(*judge(mm, *figure(f, ufl), ufl))
+            cls = CLASS_WORDS.get(noun)
+            if cls is None and RE_UNRELIABLE.search(text):
+                nfl = Filt(unreliable=True)
+                emit(*judge(n, *figure(f, nfl), nfl))
+                continue
+            if cls is None:
+                in_clause = {
+                    CLASS_WORDS[w] for w in re.findall(r"\b\w+\b", text) if w in CLASS_WORDS
+                }
+                if len(in_clause) == 1:
+                    cls = next(iter(in_clause))
+                elif not in_clause and RE_STABLE_CUE.search(text) and not stable_u:
+                    nfl = Filt(stable_only=True)
+                    emit(*judge(n, *figure(f, nfl), nfl))
+                    continue
+                elif not in_clause and len(classes_in_text) == 1:
+                    cls = next(iter(classes_in_text))
             if cls is None:
                 emit(UNCERTAIN, f"'{n} of the {mm}': cannot tell which single class N refers to")
                 continue
             class_used = True
-            cfl = Filt(cls=cls, stable_only=stable_q)
+            cfl = Filt(cls=cls, stable_only=stable_u or stable_sentence)
             emit(*judge(n, *figure(f, cfl), cfl))
         # --- "of the M tracked vehicles [with a stable class]" universe ------------------------
         for m in list(RE_UNIVERSE.finditer(text)):
@@ -440,4 +548,10 @@ def check_aggregates(clean: str, rules_in_text: list[str], cited_tids: set, f: E
                 )
                 continue
             evaluate(n, ci, clause, remainder, universe_stable, cls=cls, pair=True)
+        # --- a bare "N were ..." clause that continues the previous subject ---------------------
+        if len(out) == emitted_before:
+            m = RE_BARE_COUNT.match(text)
+            if m and _num(m.group(1)) not in named_ids:  # "vehicles 259 and 316 entered ..."
+                n = _num(m.group(1))
+                evaluate(n, ci, clause, text[m.end() :], universe_stable)
     return out, bool(out), class_used

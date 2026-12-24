@@ -322,10 +322,11 @@ def test_two_counts_joined_by_and_are_read_as_two_claims_and_time_ranges_survive
     )
     status, why = chk(text, ids)
     # both counts are true for the episode and verified separately (one "count" finding each);
-    # the statement is only uncertain because it claims two directions the cited-track check
-    # cannot attribute (pre-existing behaviour), and no count is misjudged
+    # the statement cites every track, including tracks that show neither claimed direction, and
+    # the cited-track check cannot tell which clause they were cited for: uncertain, no count
+    # is misjudged
     assert status == UNCERTAIN, why
-    assert "several directions" in why and "(verified: count, count)" in why
+    assert "in separate clauses" in why and "(verified: count, count)" in why
     assert "statement says" not in why
     # a range "between 21.36 s and 27.12 s" must not be cut at its "and"
     s = STATEMENTS[(2, 3)]

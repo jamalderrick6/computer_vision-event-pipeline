@@ -118,16 +118,15 @@ def _write(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def export_reports(session, out_dir: str | Path | None = None, incident_id: int | None = None):
-    """Writes one JSON per report (all reports, or those of one episode) and index.json.
-    Returns the list of paths written."""
+def export_reports(
+    session, out_dir: str | Path | None = None, incident_id=None, prompt_version=None
+):
+    """Writes one JSON per report (all reports, or those of the given episode id(s) / prompt
+    version) and index.json. Returns the list of paths written."""
     out = Path(out_dir or config.EXPORT_DIR)
     out.mkdir(parents=True, exist_ok=True)
-    q = select(Report).order_by(Report.id)
-    if incident_id is not None:
-        q = q.where(Report.incident_id == incident_id)
     paths, index = [], []
-    for rep in session.scalars(q):
+    for rep in _select_reports(session, incident_id, prompt_version):
         rec = report_record(session, rep)
         path = out / _filename(rec)
         _write(path, rec)
@@ -168,11 +167,165 @@ def _row(rec: dict) -> dict:
     }
 
 
-def summary_rows(session, incident_id: int | None = None) -> list[dict]:
+def _select_reports(session, incident_ids=None, prompt_version=None):
     q = select(Report).order_by(Report.id)
-    if incident_id is not None:
-        q = q.where(Report.incident_id == incident_id)
-    return [_row(report_record(session, rep)) for rep in session.scalars(q)]
+    if incident_ids:
+        ids = [incident_ids] if isinstance(incident_ids, int) else list(incident_ids)
+        q = q.where(Report.incident_id.in_(ids))
+    if prompt_version:
+        q = q.where(Report.prompt_version == prompt_version)
+    return list(session.scalars(q))
+
+
+def summary_rows(session, incident_id=None, prompt_version=None) -> list[dict]:
+    """incident_id: one id, a list of ids, or None for all."""
+    return [
+        _row(report_record(session, rep))
+        for rep in _select_reports(session, incident_id, prompt_version)
+    ]
+
+
+LABEL_COLUMNS = [
+    "report_id",
+    "model",
+    "prompt_version",
+    "episode_id",
+    "camera_id",
+    "position",
+    "statement_text",
+    "cited_event_ids",
+    "cited_events",
+    "aggregate_keys",
+    "checker_status",
+    "checker_reason",
+    "human_label",
+    "notes",
+]
+
+
+def _event_brief(e) -> str:
+    rule = f" {e.rule_name}" if e.rule_name else ""
+    track = f" t{e.track_id}" if e.track_id is not None else ""
+    return f"{e.id}:{e.kind}@{e.video_time_seconds:.2f}s{track}{rule}"
+
+
+def label_rows(session, incident_ids=None, prompt_version=None) -> list[dict]:
+    """One row per statement of every (non-failed) report, with the cited events spelled out so
+    the sheet can be labelled without the database. human_label and notes are left empty."""
+    from pipeline.claimcheck import _episode_inputs
+
+    rows, cache = [], {}
+    for rep in _select_reports(session, incident_ids, prompt_version):
+        if rep.status == "failed":
+            continue
+        if rep.incident_id not in cache:
+            inc = session.get(Incident, rep.incident_id)
+            cache[rep.incident_id] = (inc, _episode_inputs(session, inc)[0])
+        inc, members = cache[rep.incident_id]
+        for st in session.scalars(
+            select(ReportStatement)
+            .where(ReportStatement.report_id == rep.id)
+            .order_by(ReportStatement.position)
+        ):
+            cited = [members[i] for i in st.event_ids if i in members]
+            rows.append(
+                {
+                    "report_id": rep.id,
+                    "model": rep.model,
+                    "prompt_version": rep.prompt_version,
+                    "episode_id": rep.incident_id,
+                    "camera_id": inc.camera_id,
+                    "position": st.position,
+                    "statement_text": st.text,
+                    "cited_event_ids": " ".join(str(i) for i in st.event_ids),
+                    "cited_events": "; ".join(_event_brief(e) for e in cited),
+                    "aggregate_keys": " ".join(st.aggregate_keys or []),
+                    "checker_status": st.check_status or "",
+                    "checker_reason": st.check_reason or "",
+                    "human_label": "",
+                    "notes": "",
+                }
+            )
+    return rows
+
+
+def episode_fact_sheet(session, incident_id: int) -> str:
+    """Markdown: the episode's aggregates (with member tracks) and its track list, computed from
+    the same data the checker uses, so a labeller needs no database."""
+    from pipeline import claimagg
+    from pipeline.claimcheck import _episode_inputs
+
+    inc = session.get(Incident, incident_id)
+    members, tcs = _episode_inputs(session, inc)
+    facts = claimagg.episode_facts(members, tcs)
+    catalog = claimagg.aggregate_catalog(facts, tcs)
+    by_track: dict[int, list] = {}
+    for e in members.values():
+        if e.track_id is not None:
+            by_track.setdefault(e.track_id, []).append(e)
+    lines = [
+        f"# Episode {incident_id} fact sheet ({inc.camera_id})",
+        "",
+        f"Video window {inc.window_start_s:.2f}-{inc.window_end_s:.2f} s; {len(members)} events; "
+        f"{len(facts.tracks)} tracks. Trigger: {inc.trigger_name}. The clips contain no real "
+        "incidents: this is ordinary traffic that tripped a rule.",
+        "",
+        "## How to label (column `human_label` of the CSV)",
+        "- `true`: every claim in the statement is correct for this episode, judged from the "
+        "tables below (not from the cited events alone: a whole-episode figure is true if it is "
+        "the episode's figure).",
+        "- `false`: at least one claim is wrong.",
+        "- `unclear`: you cannot tell from this sheet. Put the reason in `notes`.",
+        "Do not look at `checker_status` before labelling if you want an independent label.",
+        "",
+        "## Aggregates (value = distinct tracks; member tracks listed)",
+        "",
+        "| key | what | value | member tracks |",
+        "|---|---|---|---|",
+    ]
+    for key, e in catalog.items():
+        tracks = sorted({members[i].track_id for i in e["event_ids"]})
+        lines.append(f"| `{key}` | {e['what']} | {e['value']} | {' '.join(map(str, tracks))} |")
+    lines += [
+        "",
+        "## Tracks",
+        "",
+        "| track | class state | dominant class | direction | first-last event (s) | rule events |",
+        "|---|---|---|---|---|---|",
+    ]
+    for t in sorted(by_track):
+        evs = sorted(by_track[t], key=lambda e: e.video_time_seconds)
+        tc = tcs.get(t)
+        rules = "; ".join(
+            f"{e.kind} {e.rule_name} @{e.video_time_seconds:.2f}" for e in evs if e.rule_name
+        )
+        lines.append(
+            f"| {t} | {tc.state if tc else '-'} | {tc.dominant if tc else '-'} | "
+            f"{facts.direction[t]} | {evs[0].video_time_seconds:.2f}-"
+            f"{evs[-1].video_time_seconds:.2f} | {rules} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_label_sheet(session, out_dir, incident_ids=None, prompt_version=None) -> list[Path]:
+    """Writes label_sheet_<UTC time>.csv and one episode_<id>_facts.md per episode in the sheet."""
+    import csv
+
+    out = Path(out_dir or config.EXPORT_DIR)
+    out.mkdir(parents=True, exist_ok=True)
+    rows = label_rows(session, incident_ids, prompt_version)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = out / f"label_sheet_{stamp}.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=LABEL_COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+    paths = [path]
+    for ep in sorted({r["episode_id"] for r in rows}):
+        fp = out / f"episode_{ep}_facts.md"
+        fp.write_text(episode_fact_sheet(session, ep), encoding="utf-8")
+        paths.append(fp)
+    return paths
 
 
 def _fmt(v, spec=""):
@@ -212,7 +365,18 @@ def format_table(rows: list[dict]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pipeline.export")
-    ap.add_argument("--incident-id", type=int, help="only the reports of this episode")
+    ap.add_argument(
+        "--incident-id",
+        type=int,
+        action="append",
+        help="only the reports of this episode (repeat for several)",
+    )
+    ap.add_argument("--prompt-version", help="only reports drafted with this prompt version")
+    ap.add_argument(
+        "--label-sheet",
+        action="store_true",
+        help="write label_sheet_<time>.csv (+ an episode fact sheet each) for hand labelling",
+    )
     ap.add_argument("--out", default=None, help=f"default {config.EXPORT_DIR}")
     ap.add_argument("--table", action="store_true", help="print the per-report summary table")
     args = ap.parse_args(argv)
@@ -220,10 +384,19 @@ def main(argv: list[str] | None = None) -> int:
     from pipeline.db import make_engine, make_session_factory
 
     with make_session_factory(make_engine())() as s:
-        paths = export_reports(s, args.out, args.incident_id)
-        print(f"wrote {len(paths)} report file(s) + index.json to {args.out or config.EXPORT_DIR}")
+        if args.label_sheet:
+            for p in write_label_sheet(s, args.out, args.incident_id, args.prompt_version):
+                print(f"wrote {p}")
+        else:
+            paths = export_reports(s, args.out, args.incident_id, args.prompt_version)
+            print(
+                f"wrote {len(paths)} report file(s) + index.json to {args.out or config.EXPORT_DIR}"
+            )
         if args.table:
-            print(format_table(summary_rows(s, args.incident_id)))
+            for ep in args.incident_id or [None]:
+                rows = summary_rows(s, ep, args.prompt_version)
+                print(f"\nepisode {ep}" if ep is not None else "")
+                print(format_table(rows))
     return 0
 
 
